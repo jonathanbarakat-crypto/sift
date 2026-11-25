@@ -70,6 +70,11 @@ FORBIDDEN_RESPONSE_KEYS = frozenset(
         "bars",
         "raw_bars",
         "params_json",
+        "gamma",
+        "gamma_hat",
+        "gamma_true",
+        "phi_leader",
+        "phi_follower",
         "password",
         "password_hash",
         "token_hash",
@@ -129,9 +134,10 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
     "s5_status": frozenset({"pending", "pass", "fail", "skipped"}),
     "stage": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "s6"}),
     "stages_passed": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "s6"}),
-    "killed_at": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "screen"}),
+    "killed_at": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "screen", "bronze_floor_not_met"}),
     "ceremony_segment": frozenset({"flicker", "amber_control", "s5_validation"}),
     "family": frozenset({"pairs", "lead_lag", "deck"}),
+    "allowed_families": frozenset({"pairs", "lead_lag"}),
     "kind": frozenset({"regular", "ghost"}),
     "tier": frozenset({"bronze", "silver", "gold", "platinum"}),
     "decayed_from": frozenset({"bronze", "silver", "gold", "platinum"}),
@@ -156,13 +162,14 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
         "failed",
     }),
     "band": frozenset({"compressed", "normal", "stretched", "unavailable"}),
-    "anchor_role": frozenset({"slot_a", "slot_b"}),
+    "anchor_role": frozenset({"slot_a", "slot_b", "leader", "follower"}),
     "anchor_sector": frozenset({"all", "unclassified"} | set(SECTOR_BUCKETS)),
     "sector_bucket": frozenset(
         {
             "all",
             "unclassified",
             "cross_sectional_pairs_aggregate",
+            "directed_lead_lag_aggregate",
             "diversified_multi_sector",
             "sector_neutral_aggregate",
         }
@@ -173,6 +180,7 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
             "all",
             "unclassified",
             "cross_sectional_pairs_aggregate",
+            "directed_lead_lag_aggregate",
             "diversified_multi_sector",
             "sector_neutral_aggregate",
         }
@@ -272,7 +280,7 @@ _OPAQUE_ID_REGEXES: dict[str, re.Pattern[str]] = {
     "connection_id": re.compile(r"^conn-(?:v\d+-)?[0-9a-f]{6,64}$"),
     "removed": re.compile(r"^conn-(?:v\d+-)?[0-9a-f]{6,64}$"),
     "candidate_id": re.compile(
-        r"^(?:example-pair-[a-z0-9-]+|slot-(?:direct|anchored|uniform_random)|cand-[0-9a-f]{6,64}|wh-[0-9a-f]{6,64})$"
+        r"^(?:example-(?:pair|lead-lag)-[a-z0-9-]+|slot-(?:direct|anchored|uniform_random)|cand-[0-9a-f]{6,64}|wh-[0-9a-f]{6,64})$"
     ),
     "stream_url": re.compile(r"^/api/mining/runs/run-(?:[0-9a-f]{6,48}|orphan-\d+)/stream$"),
     "poll_url": re.compile(r"^/api/mining/runs/run-(?:[0-9a-f]{6,48}|orphan-\d+)$"),
