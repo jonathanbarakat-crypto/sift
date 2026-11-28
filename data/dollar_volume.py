@@ -40,7 +40,7 @@ Canonical basis implemented here:
 from __future__ import annotations
 
 import math
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -64,16 +64,29 @@ SPLIT_VOLUME_MIN_JUMP_FWD = 2.5
 SPLIT_VOLUME_MIN_JUMP_REV = 2.5
 SPLIT_VOLUME_SCORE_TOL = 0.40
 SPLIT_VOLUME_REV_MIN_SCORE = 0.50
+SPLIT_VOLUME_REV_MAX_SCORE_SLOPE = 0.45
+SPLIT_VOLUME_REV_MAX_SCORE_EXCESS = 0.85
 SPLIT_PARTIAL_REV_MAX_RATIO = 0.10
 SPLIT_PARTIAL_REV_MIN_PRE_BARS = 40
 SPLIT_PARTIAL_REV_MIN_POST_BARS = 10
 SPLIT_PARTIAL_REV_MIN_DV_MULT = 15.0
+SPLIT_PARTIAL_REV_STEP_WINDOW = 10
+SPLIT_PARTIAL_REV_MIN_INTERNAL_STEP = 5.0
 MAX_SPLIT_EXDATE_PRICE_MULT = 2.5
+SPLIT_PHANTOM_MIN_ALIGNED_FRAC = 0.35
+SPLIT_PHANTOM_MAX_GAP_DAYS = 14
 
 # Foreign-exchange calendar contamination thresholds (US trading days that are
-# major non-US market holidays: Dec 26 Boxing Day, May 1 Labour Day).
+# major non-US market holidays: Dec 26 Boxing Day, May 1 Labour Day, plus active
+# trading on US-only market holidays).
 FOREIGN_CAL_MIN_HOLIDAYS = 3
 FOREIGN_CAL_MIN_MISS_FRAC = 0.80
+FOREIGN_CAL_MIN_US_HOLIDAYS = 3
+FOREIGN_CAL_MIN_US_HOLIDAY_FRAC = 0.25
+FOREIGN_CAL_MIN_EXCESS_MISS = 0.50
+FOREIGN_CAL_LOCAL_ACTIVITY_DAYS = 3
+FOREIGN_CAL_INTERIOR_SIDE_DAYS = 5
+FOREIGN_CAL_BASELINE_WINDOW_DAYS = 10
 
 # Consistency between /api/splits/ and adjusted_close (dividend factor D(t)).
 MAX_ADJ_TO_SPLIT_RATIO = 1.05
@@ -185,13 +198,69 @@ def _as_date_array(series: pd.Series) -> np.ndarray:
 
 def _filter_executed_splits(
     events: list[tuple[date, float]],
-    vintage_end: date | None,
+    vintage_end: date | str | None,
+    *,
+    last_bar_date: date | str | None = None,
+    last_close: float | None = None,
+    last_adj_close: float | None = None,
 ) -> list[tuple[date, float]]:
-    """Drop announced future splits (``split_date > vintage_end``) that have not
-    yet been applied to the vintage's bars or volume."""
-    if not events or vintage_end is None:
+    """Drop announced future splits that have not yet been applied to bars/volume.
+
+    Events strictly after ``vintage_end`` are always dropped. Events after
+    ``last_bar_date`` (e.g. a delisted symbol with a subsequent corporate split
+    recorded before ``vintage_end``) are kept ONLY when ``last_adj_close / last_close``
+    empirically matches ``1 / r_post`` rather than ``1.0``.
+    """
+    if not events:
         return events
-    return [(d, r) for d, r in events if d <= vintage_end]
+    v_end = _to_date(vintage_end)
+    candidates = [(d, r) for d, r in events if v_end is None or d <= v_end]
+    bar_end = _to_date(last_bar_date)
+    if bar_end is None or not candidates:
+        return candidates
+    in_bars = [(d, r) for d, r in candidates if d <= bar_end]
+    post_bars = [(d, r) for d, r in candidates if d > bar_end]
+    if not post_bars:
+        return in_bars
+    if (
+        last_close is not None
+        and last_adj_close is not None
+        and math.isfinite(last_close)
+        and math.isfinite(last_adj_close)
+        and last_close > 0.0
+        and last_adj_close > 0.0
+        and abs(last_close - EODHD_SENTINEL_PRICE) > EODHD_SENTINEL_TOL
+        and abs(last_adj_close - EODHD_SENTINEL_PRICE) > EODHD_SENTINEL_TOL
+    ):
+        q_last = float(last_adj_close) / float(last_close)
+        r_post = math.prod(r for _, r in post_bars)
+        if r_post > 0.0 and abs(math.log(r_post)) > 1e-6:
+            err_applied = abs(math.log(q_last * r_post))
+            err_unapplied = abs(math.log(q_last))
+            if err_applied < err_unapplied and err_applied < 0.5 * abs(math.log(r_post)):
+                return in_bars + post_bars
+    return in_bars
+
+
+def _last_valid_close_adj(
+    close: np.ndarray,
+    adj_close: np.ndarray | None,
+) -> tuple[float | None, float | None]:
+    if adj_close is None or len(close) == 0 or len(adj_close) != len(close):
+        return None, None
+    valid = (
+        np.isfinite(close)
+        & np.isfinite(adj_close)
+        & (close > 0.0)
+        & (adj_close > 0.0)
+        & (np.abs(close - EODHD_SENTINEL_PRICE) > EODHD_SENTINEL_TOL)
+        & (np.abs(adj_close - EODHD_SENTINEL_PRICE) > EODHD_SENTINEL_TOL)
+    )
+    idxs = np.flatnonzero(valid)
+    if idxs.size == 0:
+        return None, None
+    last_i = int(idxs[-1])
+    return float(close[last_i]), float(adj_close[last_i])
 
 
 def _group_split_events(
@@ -225,7 +294,7 @@ def compute_split_adjusted_dollar_volume(
     df: pd.DataFrame,
     splits: list[dict[str, Any]] | None = None,
     *,
-    vintage_end: date | None = None,
+    vintage_end: date | str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute ``(split_factors, split_adjusted_close, dollar_volume)`` for ``df``.
 
@@ -240,8 +309,21 @@ def compute_split_adjusted_dollar_volume(
     dates = _as_date_array(df["date"])
     close = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=np.float64)
     volume = pd.to_numeric(df["volume"], errors="coerce").to_numpy(dtype=np.float64)
-    end_dt = vintage_end if vintage_end is not None else max(dates)
-    events = _filter_executed_splits(parse_split_events(splits), end_dt)
+    order = np.argsort(dates, kind="mergesort")
+    bar_end = dates[order[-1]]
+    end_dt = _to_date(vintage_end) if vintage_end is not None else bar_end
+    last_close: float | None = None
+    last_adj: float | None = None
+    if "adjusted_close" in df.columns:
+        adj = pd.to_numeric(df["adjusted_close"], errors="coerce").to_numpy(dtype=np.float64)
+        last_close, last_adj = _last_valid_close_adj(close[order], adj[order])
+    events = _filter_executed_splits(
+        parse_split_events(splits),
+        end_dt,
+        last_bar_date=bar_end,
+        last_close=last_close,
+        last_adj_close=last_adj,
+    )
     factors = cumulative_split_factors(dates, events)
     split_adj_close = close / factors
     dollar_volume = split_adj_close * volume
@@ -257,16 +339,17 @@ def check_split_price_continuity(
     split (equivalently, ``split_adjusted_close`` is continuous across the ex-date).
 
     Catches duplicate/phantom splits (e.g. ``JDSU`` applying 1:8 twice -> 8.2x
-    cliff) and inverted/mis-dated splits (e.g. ``RHT`` 2000-01-10 -> 4.3x jump,
-    ``AMCC`` 2007-12-11 -> 3.8x jump).
+    cliff), inverted/mis-dated splits (e.g. ``RHT`` 2000-01-10 -> 4.3x jump,
+    ``AMCC`` 2007-12-11 -> 3.8x jump), and phantom 2:1 splits where raw close
+    failed to move in direction ``1 / ratio``.
     """
     if len(dates) < 2 or not events:
         return []
-    groups = _group_split_events(dates, events)
-    if not groups:
-        return []
     valid = np.isfinite(close) & (close > 0.0)
     if int(valid.sum()) < 2:
+        return []
+    groups = _group_split_events(dates[valid], events)
+    if not groups:
         return []
     factors = cumulative_split_factors(dates, events)
     split_c = close / factors
@@ -277,7 +360,7 @@ def check_split_price_continuity(
             continue
         prev_bound = groups[i - 1][1] if i > 0 else date.min
         next_bound = groups[i + 1][0] if i + 1 < n_groups else date.max
-        pre_idx = np.flatnonzero(valid & (dates > prev_bound) & (dates < d_start))
+        pre_idx = np.flatnonzero(valid & (dates >= prev_bound) & (dates < d_start))
         post_idx = np.flatnonzero(valid & (dates >= d_end) & (dates < next_bound))
         if pre_idx.size == 0 or post_idx.size == 0:
             continue
@@ -291,6 +374,22 @@ def check_split_price_continuity(
                 f"{d_start.isoformat()} split (r={ratio:g}): split_adjusted_close "
                 f"jumped {jump:.2g}x across ex-date (> {MAX_SPLIT_EXDATE_PRICE_MULT:g}x)"
             )
+            continue
+        # Directional check catches phantom splits (e.g. 2:1 where close stays flat)
+        # while ignoring multi-week halt gaps where fundamental moves dominate.
+        d_pre = dates[pre_idx[-1]]
+        d_post = dates[post_idx[0]]
+        if (d_post - d_pre).days <= SPLIT_PHANTOM_MAX_GAP_DAYS:
+            c_pre = float(close[pre_idx[-1]])
+            c_post = float(close[post_idx[0]])
+            expected_log_move = -math.log(ratio)
+            raw_log_move = math.log(c_post / c_pre)
+            aligned_move = raw_log_move * math.copysign(1.0, expected_log_move)
+            if aligned_move < SPLIT_PHANTOM_MIN_ALIGNED_FRAC * abs(expected_log_move):
+                mismatches.append(
+                    f"{d_start.isoformat()} split (r={ratio:g}): phantom/unexecuted split — "
+                    f"raw close moved {c_post / c_pre:.3g}x instead of ~{1.0 / ratio:.3g}x across ex-date"
+                )
     return mismatches
 
 
@@ -302,27 +401,28 @@ def check_split_volume_consistency(
 ) -> list[str]:
     """Verify empirically whether EODHD restated ``volume`` across each split.
 
-    Compares pre-split vs post-split median dollar volume around each split
-    (merging zero-bar-gap duplicate splits). For reverse splits, flags both:
+    Compares pre-split vs post-split median dollar volume on the common
+    ``S_post`` basis (``dv_adj = (close / factors) * volume``):
       1. Local boundary cliff where split-adjusted DV collapses >= 2.5x and
-         raw ``close * volume`` matches ``dv_post`` better than split-adjusted DV
-         (``unadj_score >= 0.50``, no upper cap).
+         matches unadjusted volume (with ratio-scaled upper score bound to spare
+         legitimate organic liquidity drops around small reverse splits).
       2. Partial historical restatement on large reverse splits (``r <= 0.10``)
-         where EODHD restated only the final few weeks before the split while
-         leaving earlier history unadjusted (e.g. ``CXRXF``, ``USU``, ``BTUUQ``).
+         where EODHD restated only the final ~20 bars before the split while
+         leaving earlier history unadjusted (detected via an internal step break
+         inside ``pre_all`` rather than multi-year ``pre_all`` vs ``post_all``).
 
     Inputs must be sorted ascending by ``dates``. Returns human-readable
     mismatch descriptions (empty list when consistent).
     """
     if len(dates) < 2 or not events:
         return []
-    groups = _group_split_events(dates, events)
-    if not groups:
-        return []
-    mismatches: list[str] = []
     valid = np.isfinite(close) & (close > 0.0) & np.isfinite(volume) & (volume > 0.0)
     if int(valid.sum()) < 2:
         return []
+    groups = _group_split_events(dates[valid], events)
+    if not groups:
+        return []
+    mismatches: list[str] = []
 
     factors = cumulative_split_factors(dates, events)
     dv_adj = (close / factors) * volume
@@ -334,25 +434,28 @@ def check_split_volume_consistency(
         prev_dt = groups[i - 1][1] if i > 0 else date.min
         next_dt = groups[i + 1][0] if i + 1 < n_groups else date.max
 
-        pre_all = np.flatnonzero(valid & (dates > prev_dt) & (dates < d_start))
+        pre_all = np.flatnonzero(valid & (dates >= prev_dt) & (dates < d_start))
         post_all = np.flatnonzero(valid & (dates >= d_end) & (dates < next_dt))
         if pre_all.size == 0 or post_all.size == 0:
             continue
         pre_idx = pre_all[-SPLIT_CHECK_WINDOW_BARS:]
         post_idx = post_all[:SPLIT_CHECK_WINDOW_BARS]
 
-        dv_pre_raw = float(np.median(close[pre_idx] * volume[pre_idx]))
-        dv_post = float(np.median(close[post_idx] * volume[post_idx]))
+        dv_pre_adj = float(np.median(dv_adj[pre_idx]))
+        dv_post_adj = float(np.median(dv_adj[post_idx]))
         flagged_local = False
-        if dv_pre_raw > 0.0 and dv_post > 0.0:
-            dv_pre_adj = dv_pre_raw / ratio
+        if dv_pre_adj > 0.0 and dv_post_adj > 0.0:
             log_r = math.log(ratio)
-            log_jump_adj = math.log(dv_post / dv_pre_adj)
+            log_jump_adj = math.log(dv_post_adj / dv_pre_adj)
             unadj_score = log_jump_adj / log_r
             if ratio < 1.0:
+                max_unadj_score = 1.0 + min(
+                    SPLIT_VOLUME_REV_MAX_SCORE_EXCESS,
+                    SPLIT_VOLUME_REV_MAX_SCORE_SLOPE * abs(log_r),
+                )
                 if (
                     log_jump_adj <= -math.log(SPLIT_VOLUME_MIN_JUMP_REV)
-                    and unadj_score >= SPLIT_VOLUME_REV_MIN_SCORE
+                    and SPLIT_VOLUME_REV_MIN_SCORE <= unadj_score <= max_unadj_score
                 ):
                     mismatches.append(
                         f"{d_start.isoformat()} reverse split (r={ratio:g}): volume appears "
@@ -370,25 +473,57 @@ def check_split_volume_consistency(
                     )
                     flagged_local = True
 
-        # Partial historical volume restatement check for large reverse splits.
+        # Partial historical volume restatement check for large reverse splits:
+        # evaluate entirely on S_post-consistent dv_adj (dv_early_unadj = dv_early_med * ratio)
+        # and require an abrupt internal step inside pre_all so multi-year distress does not trigger.
         if (
             not flagged_local
             and ratio <= SPLIT_PARTIAL_REV_MAX_RATIO
             and pre_all.size >= SPLIT_PARTIAL_REV_MIN_PRE_BARS
             and post_all.size >= SPLIT_PARTIAL_REV_MIN_POST_BARS
         ):
-            dv_pre_med = float(np.median(dv_adj[pre_all]))
+            early_idx = pre_all[:-SPLIT_CHECK_WINDOW_BARS]
+            late_idx = pre_all[-SPLIT_CHECK_WINDOW_BARS:]
+            dv_early_med = float(np.median(dv_adj[early_idx]))
+            dv_late_med = float(np.median(dv_adj[late_idx]))
             dv_post_med = float(np.median(dv_adj[post_all]))
-            dv_pre_raw_med = float(np.median(close[pre_all] * volume[pre_all]))
-            if dv_pre_med > 0.0 and dv_post_med > 0.0 and dv_pre_raw_med > 0.0:
+            dv_early_unadj = dv_early_med * ratio
+            if (
+                dv_early_med > 0.0
+                and dv_late_med > 0.0
+                and dv_post_med > 0.0
+                and dv_early_unadj > 0.0
+            ):
+                dv_p = pd.Series(dv_adj[pre_all])
+                roll_med = dv_p.rolling(SPLIT_PARTIAL_REV_STEP_WINDOW).median().to_numpy()
+                left_med = roll_med[SPLIT_PARTIAL_REV_STEP_WINDOW - 1 : -SPLIT_PARTIAL_REV_STEP_WINDOW]
+                right_med = roll_med[2 * SPLIT_PARTIAL_REV_STEP_WINDOW - 1 :]
+                valid_pair = np.isfinite(left_med) & np.isfinite(right_med) & (right_med > 0.0)
+                max_internal_drop = (
+                    float(np.max(left_med[valid_pair] / right_med[valid_pair]))
+                    if bool(np.any(valid_pair))
+                    else 1.0
+                )
+                min_mult = min(SPLIT_PARTIAL_REV_MIN_DV_MULT, 0.6 / ratio)
+                internal_ratio = dv_early_med / dv_late_med
+                unadj_fits_late = (
+                    abs(math.log(dv_early_unadj / dv_late_med))
+                    < 0.5 * abs(math.log(internal_ratio))
+                )
+                unadj_fits_post = (
+                    (dv_early_med / dv_post_med) > min_mult
+                    and abs(math.log(dv_early_unadj / dv_post_med))
+                    < 0.5 * abs(math.log(dv_early_med / dv_post_med))
+                )
                 if (
-                    (dv_pre_med / dv_post_med) > SPLIT_PARTIAL_REV_MIN_DV_MULT
-                    and abs(math.log(dv_pre_raw_med / dv_post_med))
-                    < 0.5 * abs(math.log(dv_pre_med / dv_post_med))
+                    internal_ratio > min_mult
+                    and max_internal_drop >= SPLIT_PARTIAL_REV_MIN_INTERNAL_STEP
+                    and (unadj_fits_late or unadj_fits_post)
                 ):
                     mismatches.append(
                         f"{d_start.isoformat()} reverse split (r={ratio:g}): historical pre-split "
-                        f"volume appears partially unadjusted ({dv_pre_med / dv_post_med:.2g}x median DV)"
+                        f"volume appears partially unadjusted ({internal_ratio:.2g}x early/late DV, "
+                        f"step={max_internal_drop:.2g}x)"
                     )
     return mismatches
 
@@ -404,38 +539,155 @@ def _era_dollar_volume_caps(dates: np.ndarray) -> np.ndarray:
     )
 
 
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    if month == 12:
+        last = date(year, 12, 31)
+    else:
+        last = date(year, month + 1, 1) - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _observed_fixed_holiday(year: int, month: int, day: int) -> date:
+    d = date(year, month, day)
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def us_only_holidays(year: int) -> list[date]:
+    """US market holidays where non-US exchanges are typically open."""
+    hols: list[date] = []
+    if year >= 1998:
+        hols.append(_nth_weekday(year, 1, 0, 3))  # MLK Day
+    hols.extend([
+        _nth_weekday(year, 2, 0, 3),               # Presidents' Day
+        _last_weekday(year, 5, 0),                 # Memorial Day
+        _observed_fixed_holiday(year, 7, 4),       # Independence Day
+        _nth_weekday(year, 9, 0, 1),               # Labor Day
+        _nth_weekday(year, 11, 3, 4),              # Thanksgiving
+    ])
+    return hols
+
+
+def _us_non_trading_holidays(year: int) -> set[date]:
+    hols = set(us_only_holidays(year))
+    hols.add(_observed_fixed_holiday(year, 1, 1))
+    hols.add(_observed_fixed_holiday(year, 12, 25))
+    hols.add(_observed_fixed_holiday(year + 1, 1, 1))
+    return hols
+
+
 def _check_us_foreign_calendar(dates: np.ndarray, volume: np.ndarray) -> list[str]:
-    """Detect non-US exchange series (or multi-year ticker-reuse holes) leaked
-    into EODHD's US symbol list by checking US trading days that are major
-    non-US holidays:
-      * Dec 26 when Tue–Fri (US open; UK/Commonwealth Boxing Day closed)
-      * May 1 when Mon–Fri (US open; Europe/Russia/LatAm/Asia Labour Day closed)
+    """Detect non-US exchange series leaked into EODHD's US symbol list.
+
+    Two complementary checks conditioned on active local trading:
+      1. Positive US-holiday trading: volume > 0 on US-only holidays (MLK Day,
+         Presidents' Day, Memorial Day, July 4, Labor Day, Thanksgiving).
+      2. Conditioned Dec-26 / May-1 misses: misses during interior active
+         stretches measured against the symbol's matched local non-holiday
+         weekday miss rate (sparing illiquid/dormant US tickers).
     """
     if len(dates) < 20:
         return []
     lo, hi = dates[0], dates[-1]
-    if hi.year - lo.year < FOREIGN_CAL_MIN_HOLIDAYS - 1:
-        return []
     active_dates = set(dates[np.isfinite(volume) & (volume > 0.0)])
-    dec26 = [
-        date(y, 12, 26)
-        for y in range(lo.year, hi.year + 1)
-        if lo <= date(y, 12, 26) <= hi and date(y, 12, 26).weekday() in (1, 2, 3, 4)
-    ]
-    may1 = [
-        date(y, 5, 1)
-        for y in range(lo.year, hi.year + 1)
-        if lo <= date(y, 5, 1) <= hi and date(y, 5, 1).weekday() < 5
-    ]
+    if not active_dates:
+        return []
+
+    def _has_local_activity(d: date) -> bool:
+        has_near = any(
+            (d + timedelta(days=k)) in active_dates
+            for k in range(-FOREIGN_CAL_LOCAL_ACTIVITY_DAYS, FOREIGN_CAL_LOCAL_ACTIVITY_DAYS + 1)
+            if k != 0
+        )
+        if not has_near:
+            return False
+        has_left = any(
+            (d - timedelta(days=k)) in active_dates
+            for k in range(1, FOREIGN_CAL_INTERIOR_SIDE_DAYS + 1)
+        )
+        has_right = any(
+            (d + timedelta(days=k)) in active_dates
+            for k in range(1, FOREIGN_CAL_INTERIOR_SIDE_DAYS + 1)
+        )
+        return has_left and has_right
+
     hits: list[str] = []
-    if len(dec26) >= FOREIGN_CAL_MIN_HOLIDAYS:
-        miss = sum(1 for d in dec26 if d not in active_dates)
-        if miss / len(dec26) >= FOREIGN_CAL_MIN_MISS_FRAC:
-            hits.append(f"missing/zero-vol on {miss}/{len(dec26)} US Dec-26 sessions")
-    if len(may1) >= FOREIGN_CAL_MIN_HOLIDAYS:
-        miss = sum(1 for d in may1 if d not in active_dates)
-        if miss / len(may1) >= FOREIGN_CAL_MIN_MISS_FRAC:
-            hits.append(f"missing/zero-vol on {miss}/{len(may1)} US May-1 sessions")
+
+    # 1. Positive US-holiday trading check.
+    us_hols = [
+        d
+        for y in range(lo.year, hi.year + 1)
+        for d in us_only_holidays(y)
+        if lo <= d <= hi
+    ]
+    us_elig = [d for d in us_hols if (d in active_dates) or _has_local_activity(d)]
+    us_active = [d for d in us_elig if d in active_dates]
+    if (
+        len(us_active) >= FOREIGN_CAL_MIN_US_HOLIDAYS
+        and (len(us_active) / len(us_elig)) >= FOREIGN_CAL_MIN_US_HOLIDAY_FRAC
+    ):
+        hits.append(f"active volume on {len(us_active)}/{len(us_elig)} US market holidays")
+
+    # 2. Conditioned Dec-26 / May-1 holiday misses vs matched non-holiday baseline.
+    if hi.year - lo.year >= FOREIGN_CAL_MIN_HOLIDAYS - 1:
+        excluded_baseline: set[date] = set()
+        for y in range(lo.year - 1, hi.year + 2):
+            excluded_baseline.update(_us_non_trading_holidays(y))
+            excluded_baseline.add(date(y, 12, 26))
+            excluded_baseline.add(date(y, 5, 1))
+
+        def _eval_foreign_holiday_misses(cand_dates: list[date], label: str) -> None:
+            elig = [d for d in cand_dates if (d in active_dates) or _has_local_activity(d)]
+            if len(elig) < FOREIGN_CAL_MIN_HOLIDAYS:
+                return
+            miss = sum(1 for d in elig if d not in active_dates)
+            miss_frac = miss / len(elig)
+            if miss_frac < FOREIGN_CAL_MIN_MISS_FRAC:
+                return
+            ref_days = [
+                d + timedelta(days=k)
+                for d in elig
+                for k in range(-FOREIGN_CAL_BASELINE_WINDOW_DAYS, FOREIGN_CAL_BASELINE_WINDOW_DAYS + 1)
+                if k != 0
+                and lo <= (d + timedelta(days=k)) <= hi
+                and (d + timedelta(days=k)).weekday() < 5
+                and (d + timedelta(days=k)) not in excluded_baseline
+            ]
+            ref_miss_frac = (
+                sum(1 for r in ref_days if r not in active_dates) / len(ref_days)
+                if ref_days
+                else 0.0
+            )
+            excess_miss = miss_frac - ref_miss_frac
+            if excess_miss >= FOREIGN_CAL_MIN_EXCESS_MISS:
+                hits.append(
+                    f"missing/zero-vol on {miss}/{len(elig)} US {label} sessions "
+                    f"(baseline miss {ref_miss_frac:.0%}, excess {excess_miss:.0%})"
+                )
+
+        dec26 = [
+            date(y, 12, 26)
+            for y in range(lo.year, hi.year + 1)
+            if lo <= date(y, 12, 26) <= hi and date(y, 12, 26).weekday() in (1, 2, 3, 4)
+        ]
+        may1 = [
+            date(y, 5, 1)
+            for y in range(lo.year, hi.year + 1)
+            if lo <= date(y, 5, 1) <= hi and date(y, 5, 1).weekday() < 5
+        ]
+        _eval_foreign_holiday_misses(dec26, "Dec-26")
+        _eval_foreign_holiday_misses(may1, "May-1")
+
     return hits
 
 
@@ -452,6 +704,7 @@ def evaluate_symbol_dollar_volume(
     full_df: pd.DataFrame | None = None,
     splits: list[dict[str, Any]] | None = None,
     check_us_calendar: bool = True,
+    vintage_end: date | str | None = None,
 ) -> dict[str, Any]:
     """Compute split-adjusted dollar volume and data-quality diagnostics for one symbol.
 
@@ -462,6 +715,23 @@ def evaluate_symbol_dollar_volume(
     filtering unexecuted future splits, split-vs-volume/price continuity, and
     missing-splits detection).
     """
+    if asof_df.empty:
+        return {
+            "avg_dollar_volume": float("nan"),
+            "median_dollar_volume": float("nan"),
+            "max_bar_dollar_volume": float("nan"),
+            "bars": 0,
+            "first_date": None,
+            "last_date": None,
+            "mean_close": float("nan"),
+            "median_close": float("nan"),
+            "mean_split_adjusted_close": float("nan"),
+            "mean_adjusted_close": float("nan"),
+            "splits_verified": splits is not None,
+            "n_splits": 0,
+            "reason_codes": [],
+            "reason": "",
+        }
     dates_raw = _as_date_array(asof_df["date"])
     order = np.argsort(dates_raw, kind="mergesort")
     dates = dates_raw[order]
@@ -480,8 +750,15 @@ def evaluate_symbol_dollar_volume(
     else:
         f_dates, f_close, f_adj, f_vol = dates, close, adj_close, volume
 
-    vintage_end = f_dates[-1] if len(f_dates) else None
-    events = _filter_executed_splits(parse_split_events(splits), vintage_end)
+    last_bar_date = f_dates[-1] if len(f_dates) else None
+    last_close, last_adj = _last_valid_close_adj(f_close, f_adj)
+    events = _filter_executed_splits(
+        parse_split_events(splits),
+        vintage_end,
+        last_bar_date=last_bar_date,
+        last_close=last_close,
+        last_adj_close=last_adj,
+    )
     factors = cumulative_split_factors(dates, events)
     split_adj_close = close / factors
     dollar_vol = split_adj_close * volume

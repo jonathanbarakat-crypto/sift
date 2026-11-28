@@ -40,20 +40,60 @@ _PREFERRED_SERIES_RE = re.compile(r"^P[A-Z]$")
 # (e.g. FGBLZ26, FMWOM26, FXXPM26, FBTPM26, FOATZ26).
 _FUTURES_CONTRACT_RE = re.compile(r"^F[A-Z]{3}[FGHJKMNQUVXZ]\d{2}$")
 
+# Multi-char EODHD exchange suffixes stripped only from the trailing `.EX`
+# position so multi-segment symbols like `BAC.WS.A.US` or `AESPW.US` keep
+# their security-type markers intact. None collide with class shares (`A`/`B`)
+# or `_NON_COMMON_SUFFIXES`.
+_UNAMBIGUOUS_EXCHANGE_SUFFIXES = {
+    "US", "LSE", "TO", "CN", "NE", "XETRA", "STU", "MU", "DU", "HM", "BE",
+    "AS", "BR", "LS", "MC", "MI", "SW", "VX", "ST", "OL", "CO", "HE", "VI",
+    "WA", "AU", "NZ", "HK", "KO", "KQ", "TW", "TWO", "SI", "NSE", "BO", "SA",
+    "MX", "JSE", "TA", "SR", "QA", "SHG", "SHE", "BK", "JK", "KL", "VN",
+    "MCX", "IS", "AT", "IR", "BUD", "RO", "WAR", "EGX",
+}
+
 _NON_COMMON_NAME_MARKERS = (
-    "future",
     "(cbt)",
     "(cme)",
     "when issued",
     "warrant",
-    "preferred",
-    " prf ",
     "series trust",
     "proshares trust",
     "tidal trust",
     "ishares",
-    " etf",
 )
+
+_NON_COMMON_NAME_RES = (
+    # Futures contracts (without catching common companies like FutureFuel / Future FinTech)
+    re.compile(r"\bfutures\b|\bfuture(?:\s*(?:\(|$|\d|[a-z]{3}\d{2}))", re.IGNORECASE),
+    # Preferred shares/trusts/series (without catching Preferred Bank / Preferred Apartment Communities)
+    re.compile(
+        r"\b(?:preferred\s+(?:stock|shares?|series|units?|securities|trust)"
+        r"|(?:series\s+[a-z0-9]+\s+|cum(?:ulative)?\.?\s+|non-?cum(?:ulative)?\.?\s+"
+        r"|conv(?:ertible)?\.?\s+|perp(?:etual)?\.?\s+)preferred|pfd|prf)\b"
+        r"|%\s*preferred\b|\bpreferred\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\betf\b", re.IGNORECASE),
+)
+
+
+def strip_exchange_suffix(symbol: str, exchange: str | None = None) -> str:
+    """Strip only a trailing EODHD exchange suffix (e.g. ``.US``, ``.LSE``).
+
+    Preserves class share suffixes (``BRK.B``) and multi-segment security markers
+    (``BAC.WS.A.US`` -> ``BAC.WS.A``).
+    """
+    s = str(symbol or "").strip().upper()
+    if "." not in s:
+        return s
+    stem, suffix = s.rsplit(".", 1)
+    if not stem:
+        return s
+    ex = str(exchange).strip().upper() if exchange is not None else ""
+    if (ex and suffix == ex) or suffix in _UNAMBIGUOUS_EXCHANGE_SUFFIXES:
+        return stem
+    return s
 
 
 def is_common_stock_symbol(symbol: str) -> bool:
@@ -61,7 +101,7 @@ def is_common_stock_symbol(symbol: str) -> bool:
     unit, right, preferred share, when-issued line, or futures contract)."""
     if not symbol:
         return False
-    s = symbol.strip().upper()
+    s = strip_exchange_suffix(symbol)
     if not s:
         return False
     if _FUTURES_CONTRACT_RE.match(s):
@@ -112,7 +152,10 @@ def is_common_stock_metadata(
         if ex == "US":
             return False
     if name is not None:
-        padded = f" {str(name).strip().lower()} "
+        raw_name = str(name).strip()
+        padded = f" {raw_name.lower()} "
         if any(marker in padded for marker in _NON_COMMON_NAME_MARKERS):
+            return False
+        if any(rx.search(raw_name) for rx in _NON_COMMON_NAME_RES):
             return False
     return True

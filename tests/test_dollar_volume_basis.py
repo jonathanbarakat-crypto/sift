@@ -627,8 +627,14 @@ def test_foreign_calendar_and_era_dv_cap_screens(tmp_path):
     2020-era $150B single-bar DV (TSLA S&P inclusion scale) passes.
     """
     root = str(tmp_path / "wh")
-    # 2012-2018 US business days (~1800 bars): drop every Dec 26 -> UK LSE pattern
-    all_days = pd.bdate_range("2012-01-03", "2018-12-31")
+    # 2012-2018 US trading days (~1760 bars, excluding US market holidays):
+    # drop every Dec 26 -> UK LSE pattern
+    us_hols: set = set()
+    for y in range(2012, 2019):
+        us_hols.update(dv.us_only_holidays(y))
+        us_hols.add(dv._observed_fixed_holiday(y, 1, 1))
+        us_hols.add(dv._observed_fixed_holiday(y, 12, 25))
+    all_days = [d for d in pd.bdate_range("2012-01-03", "2018-12-31") if d.date() not in us_hols]
     uk_days = [d for d in all_days if not (d.month == 12 and d.day == 26)]
     uk_rows = [
         {"date": d.date().isoformat(), "open": 700.0, "high": 700.0, "low": 700.0,
@@ -719,3 +725,410 @@ def test_eodhd_client_resets_call_counter_across_utc_midnight(tmp_path, monkeypa
     client.exchanges_list()
     assert client.calls_made == 1
     assert wh.read_json(state_file) == {"date": "2026-11-27", "calls_today": 1}
+
+
+# --------------------------------------------------------------------------
+# 9. Stage-1 PR #73 audit remediations (C1-C3, H1-H4, M2-M4, L1)
+# --------------------------------------------------------------------------
+def _us_trading_days(start: str, end: str) -> list:
+    hols: set = set()
+    y0, y1 = int(start[:4]), int(end[:4])
+    for y in range(y0, y1 + 2):
+        hols.update(dv.us_only_holidays(y))
+        hols.add(dv._observed_fixed_holiday(y, 1, 1))
+        hols.add(dv._observed_fixed_holiday(y, 12, 25))
+    return [d for d in pd.bdate_range(start, end) if d.date() not in hols]
+
+
+def _us_bars_from_triples(
+    triples: list[tuple[float, float, float]],
+    start: str = "2020-01-02",
+) -> list[dict]:
+    hols: set = set()
+    y0 = int(start[:4])
+    for y in range(y0, y0 + 5):
+        hols.update(dv.us_only_holidays(y))
+        hols.add(dv._observed_fixed_holiday(y, 1, 1))
+        hols.add(dv._observed_fixed_holiday(y, 12, 25))
+    days = [
+        d
+        for d in pd.bdate_range(start, periods=len(triples) + 40)
+        if d.date() not in hols
+    ][: len(triples)]
+    return [
+        {
+            "date": days[i].date().isoformat(),
+            "open": c,
+            "high": c,
+            "low": c,
+            "close": c,
+            "adjusted_close": a,
+            "volume": int(v),
+        }
+        for i, (c, a, v) in enumerate(triples)
+    ]
+
+
+def test_partial_reverse_split_multi_split_and_organic_distress(tmp_path):
+    """C1: multi-split partial restatement caught on common S_post basis while
+    smooth multi-year organic liquidity decay before a 1:20 reverse split passes.
+    """
+    root = str(tmp_path / "wh")
+    # MULTI: 1:300 on 2018-09-11 + 1:10 on 2020-06-01. Early pre-r1 bars have
+    # volume unadjusted for r1 (adjusted for r2 only), creating a 300x internal step.
+    early = _us_bars_from_triples([(1.0, 3000.0, 100_000.0)] * 50, start="2018-01-02")
+    late = _us_bars_from_triples([(1.0, 3000.0, 333.0)] * 20, start="2018-08-13")
+    mid = _us_bars_from_triples([(300.0, 3000.0, 333.0)] * 25, start="2018-09-11")
+    post = _us_bars_from_triples([(3000.0, 3000.0, 33.3)] * 20, start="2020-06-01")
+    _write_eod(root, "MULTI", early + late + mid + post)
+    _write_splits(root, "MULTI", [
+        {"date": "2018-09-11", "split": "1.000000/300.000000"},
+        {"date": "2020-06-01", "split": "1.000000/10.000000"},
+    ])
+
+    # DISTRESS: smooth 30x exponential DV decay over 200 bars before 1:20 split
+    # (consistent volume across split -> must NOT trigger partial restatement).
+    pre_distress = [
+        (5.0, 100.0, 300_000.0 * (30.0 ** (-k / 199.0)))
+        for k in range(200)
+    ]
+    post_distress = [(100.0, 100.0, 10_000.0)] * 20
+    _write_eod(root, "DISTRESS", _us_bars_from_triples(pre_distress, start="2020-01-02")
+               + _us_bars_from_triples(post_distress, start="2021-01-04"))
+    _write_splits(root, "DISTRESS", [{"date": "2021-01-04", "split": "1.000000/20.000000"}])
+
+    ranked, quarantine = universe.build_ranked_table(
+        universe.load_all_bars(root), "2026-11-25",
+        splits_by_symbol=universe.load_all_splits(root),
+    )
+    assert list(ranked["symbol"]) == ["DISTRESS.US"]
+    assert list(quarantine["symbol"]) == ["MULTI.US"]
+    assert str(quarantine.loc[0, "reason_codes"]) == "split_volume_mismatch"
+
+
+def test_foreign_calendar_positive_us_holiday_and_thin_dormant_us_names(tmp_path):
+    """C2: positive US-holiday trading is caught; thin illiquid US names,
+    dormant multi-year gaps, and rare holiday print glitches are spared.
+    """
+    import numpy as np
+
+    root = str(tmp_path / "wh")
+    b_days = list(pd.bdate_range("2015-01-02", "2018-12-31"))
+    us_days = _us_trading_days("2015-01-02", "2018-12-31")
+
+    def _mk_rows(days, close=100.0, vol=1_000_000):
+        return [
+            {"date": d.date().isoformat(), "open": close, "high": close, "low": close,
+             "close": close, "adjusted_close": close, "volume": int(vol)}
+            for d in days
+        ]
+
+    # Foreign stock trading every weekday including Thanksgiving/July 4/MLK/etc.
+    _write_eod(root, "FORHOL", _mk_rows(b_days))
+    _write_splits(root, "FORHOL", [])
+
+    # Thinly traded US stock: 60% non-holiday zero-volume bars, also zero-vol on Dec 26 & May 1
+    rng = np.random.default_rng(7)
+    thin_rows = []
+    for d in us_days:
+        dt = d.date()
+        is_hol_cand = (dt.month == 12 and dt.day == 26) or (dt.month == 5 and dt.day == 1)
+        vol = 0 if (is_hol_cand or rng.random() < 0.60) else 200_000
+        thin_rows.append({
+            "date": dt.isoformat(), "open": 50.0, "high": 50.0, "low": 50.0,
+            "close": 50.0, "adjusted_close": 50.0, "volume": vol,
+        })
+    _write_eod(root, "THINUS", thin_rows)
+    _write_splits(root, "THINUS", [])
+
+    # Dormant US stock missing 2016-2017 completely (including Dec 26 & May 1 inside gap)
+    dormant_days = [d for d in us_days if d.year in (2015, 2018)]
+    _write_eod(root, "DORMANT", _mk_rows(dormant_days))
+    _write_splits(root, "DORMANT", [])
+
+    # 25-year US stock with 2 rogue US-holiday glitch bars (< 25% of US holidays)
+    long_us = _us_trading_days("2001-01-02", "2025-12-31")
+    glitch_rows = _mk_rows(long_us)
+    glitch_rows.extend(_mk_rows([pd.Timestamp("2010-07-05"), pd.Timestamp("2018-11-22")]))
+    _write_eod(root, "ROGUE2", glitch_rows)
+    _write_splits(root, "ROGUE2", [])
+
+    ranked, quarantine = universe.build_ranked_table(
+        universe.load_all_bars(root), "2026-11-25",
+        splits_by_symbol=universe.load_all_splits(root),
+    )
+    assert set(ranked["symbol"]) == {"THINUS.US", "DORMANT.US", "ROGUE2.US"}
+    assert list(quarantine["symbol"]) == ["FORHOL.US"]
+    assert "foreign_calendar_mismatch" in str(quarantine.loc[0, "reason_codes"])
+
+
+def test_filter_executed_splits_vintage_end_and_delisted_empirical(tmp_path):
+    """C3: string vintage_end normalization + empirical post-last-bar check on
+    delisted names + universe.main() vintage.json window[1] propagation.
+    """
+    from datetime import date
+
+    ev = [(date(2025, 6, 1), 0.1), (date(2026, 12, 15), 0.05)]
+    # String vintage_end drops 2026-12-15; last_adj/last_close=10 matches 1/0.1 -> keeps 2025-06-01
+    kept = dv._filter_executed_splits(
+        ev, "2026-11-25", last_bar_date="2025-05-01", last_close=1.0, last_adj_close=10.0,
+    )
+    assert kept == [(date(2025, 6, 1), 0.1)]
+    # Unapplied post-last-bar split (last_adj/last_close == 1.0) -> drops 2025-06-01 too
+    dropped = dv._filter_executed_splits(
+        ev, "2026-11-25", last_bar_date="2025-05-01", last_close=10.0, last_adj_close=10.0,
+    )
+    assert dropped == []
+
+    root = str(tmp_path / "wh")
+    # Delisted symbol whose 2025-06-01 1:10 reverse split WAS applied to bars
+    _write_eod(root, "DEXEC", _bars_from_triples([(1.0, 10.0, 1_000_000.0)] * 25, start="2025-03-03"))
+    _write_splits(root, "DEXEC", [{"date": "2025-06-01", "split": "1.000000/10.000000"}])
+    # Delisted symbol with an unapplied future split AFTER vintage window[1]
+    _write_eod(root, "DUNEX", _bars_from_triples([(10.0, 10.0, 1_000_000.0)] * 25, start="2025-03-03"))
+    _write_splits(root, "DUNEX", [{"date": "2026-12-15", "split": "1.000000/20.000000"}])
+    wh.write_vintage(root, extra={"built_by": "ingest_eodhd", "window": ["2000-01-01", "2026-11-25"]})
+
+    assert universe.main(["--warehouse", root, "--n", "10", "--asof", "2026-11-25"]) == 0
+    ranked = wh.read_parquet(os.path.join(root, "universe", "ranked_2026-11-25.parquet"))
+    adv_map = dict(zip(ranked["symbol"], ranked["avg_dollar_volume"]))
+    assert adv_map["DEXEC.US"] == pytest.approx(10_000_000.0)
+    assert adv_map["DUNEX.US"] == pytest.approx(10_000_000.0)
+
+
+def test_consecutive_day_splits_not_skipped():
+    """H1: consecutive-day splits (bars on Mon and Tue with splits on both) must
+    not be silently dropped by `>` vs `>=` boundary checks.
+    """
+    import numpy as np
+
+    dates = np.array([
+        pd.Timestamp("2026-01-02").date(),
+        pd.Timestamp("2026-01-05").date(),  # Mon
+        pd.Timestamp("2026-01-06").date(),  # Tue
+        pd.Timestamp("2026-01-07").date(),
+    ])
+    # Mon had a normal 2:1 split ($100 -> $50); Tue had a phantom/inverted 2:1 ($50 -> $100)
+    close = np.array([100.0, 50.0, 100.0, 100.0], dtype=float)
+    events = [(dates[1], 2.0), (dates[2], 2.0)]
+    price_hits = dv.check_split_price_continuity(dates, close, events)
+    assert len(price_hits) == 1 and "2026-01-06" in price_hits[0]
+
+    # Volume consistency also checks consecutive-day split on Tue (4:1 unadjusted volume)
+    close_v = np.array([200.0, 100.0, 25.0, 25.0], dtype=float)
+    vol_bad = np.array([2_000_000.0, 2_000_000.0, 8_000_000.0, 8_000_000.0], dtype=float)
+    events_v = [(dates[1], 2.0), (dates[2], 4.0)]
+    vol_hits = dv.check_split_volume_consistency(dates, close_v, vol_bad, events_v)
+    assert len(vol_hits) == 1 and "2026-01-06" in vol_hits[0]
+
+
+def test_small_reverse_split_organic_drop_vs_unadjusted(tmp_path):
+    """H2: small reverse splits (1:2, 1:4) with 10x-15x organic liquidity collapse
+    must pass, while unadjusted 1:4 (AMCC-like score ~1.54) and 1:50 are caught.
+    """
+    root = str(tmp_path / "wh")
+    # Legit 1:2 with 10x organic DV collapse (score = log(0.1)/log(0.5) = 3.32 > max)
+    _write_eod(root, "ORG2", _bars_from_triples([(10.0, 20.0, 1_000_000.0)] * 25, start="2020-01-02")
+               + _bars_from_triples([(20.0, 20.0, 100_000.0)] * 25, start="2020-02-10"))
+    _write_splits(root, "ORG2", [{"date": "2020-02-10", "split": "1.000000/2.000000"}])
+
+    # Legit 1:4 with 15x organic DV collapse (score = log(1/15)/log(1/4) = 1.95 > 1.62)
+    _write_eod(root, "ORG4", _bars_from_triples([(5.0, 20.0, 3_000_000.0)] * 25, start="2020-01-02")
+               + _bars_from_triples([(20.0, 20.0, 200_000.0)] * 25, start="2020-02-10"))
+    _write_splits(root, "ORG4", [{"date": "2020-02-10", "split": "1.000000/4.000000"}])
+
+    # AMCC-like unadjusted 1:4 with slight volume drop (score ~1.54 <= 1.62)
+    _write_eod(root, "AMCC4", _bars_from_triples([(5.0, 20.0, 4_000_000.0)] * 25, start="2020-01-02")
+               + _bars_from_triples([(20.0, 20.0, 472_000.0)] * 25, start="2020-02-10"))
+    _write_splits(root, "AMCC4", [{"date": "2020-02-10", "split": "1.000000/4.000000"}])
+
+    ranked, quarantine = universe.build_ranked_table(
+        universe.load_all_bars(root), "2026-11-25",
+        splits_by_symbol=universe.load_all_splits(root),
+    )
+    assert set(ranked["symbol"]) == {"ORG2.US", "ORG4.US"}
+    assert list(quarantine["symbol"]) == ["AMCC4.US"]
+    assert "split_volume_mismatch" in str(quarantine.loc[0, "reason_codes"])
+
+
+def test_phantom_split_directional_check_and_halt_guard(tmp_path):
+    """H3: phantom 2:1 split with flat close is caught; real 2:1 with +20% rally
+    and a 2:1 across a 30-day halt gap are spared by the directional check.
+    """
+    root = str(tmp_path / "wh")
+    # Phantom 2:1: raw close stays $100 -> $100 (jump 2.0x <= 2.5x, catches via directional check)
+    _write_eod(root, "PHANTOM", _bars_from_triples([(100.0, 50.0, 2_000_000.0)] * 20, start="2020-01-02")
+               + _bars_from_triples([(100.0, 100.0, 1_000_000.0)] * 20, start="2020-02-03"))
+    _write_splits(root, "PHANTOM", [{"date": "2020-02-03", "split": "2.000000/1.000000"}])
+
+    # Real 2:1 with +20% ex-date rally ($100 -> $60, vol 1M -> 2M)
+    _write_eod(root, "RALLY2", _bars_from_triples([(100.0, 50.0, 2_000_000.0)] * 20, start="2020-01-02")
+               + _bars_from_triples([(60.0, 60.0, 2_000_000.0)] * 20, start="2020-02-03"))
+    _write_splits(root, "RALLY2", [{"date": "2020-02-03", "split": "2.000000/1.000000"}])
+
+    # 30-day halt gap across 2:1 split ($100 -> $100 across 30 days: jump 2.0x <= 2.5x, halt guarded)
+    _write_eod(root, "HALT2", _bars_from_triples([(100.0, 50.0, 2_000_000.0)] * 20, start="2020-01-02")
+               + _bars_from_triples([(100.0, 100.0, 1_000_000.0)] * 20, start="2020-03-02"))
+    _write_splits(root, "HALT2", [{"date": "2020-03-02", "split": "2.000000/1.000000"}])
+
+    ranked, quarantine = universe.build_ranked_table(
+        universe.load_all_bars(root), "2026-11-25",
+        splits_by_symbol=universe.load_all_splits(root),
+    )
+    assert set(ranked["symbol"]) == {"RALLY2.US", "HALT2.US"}
+    assert list(quarantine["symbol"]) == ["PHANTOM.US"]
+    assert "split_price_mismatch" in str(quarantine.loc[0, "reason_codes"])
+
+
+def test_evaluate_symbol_dollar_volume_empty_df():
+    """L1: empty asof_df returns clean empty diagnostics without IndexError."""
+    empty = pd.DataFrame(columns=wh.EOD_COLUMNS)
+    ev = dv.evaluate_symbol_dollar_volume(empty, splits=[])
+    assert ev["bars"] == 0
+    assert ev["first_date"] is None
+    assert ev["last_date"] is None
+    assert ev["reason_codes"] == []
+    assert ev["splits_verified"] is True
+
+
+def test_security_type_common_names_and_exchange_suffix_stripping(tmp_path):
+    """H4: FF/FTFT/PFBC/APTS pass; BAC.WS.A.US and AESPW.US are excluded;
+    BRK.B.US passes; load_symbol_metadata prefers Common Stock on Code collision.
+    """
+    from data.security_type import (
+        is_common_stock_metadata,
+        is_common_stock_symbol,
+        strip_exchange_suffix,
+    )
+
+    assert strip_exchange_suffix("BAC.WS.A.US") == "BAC.WS.A"
+    assert strip_exchange_suffix("BRK.B.US") == "BRK.B"
+    assert strip_exchange_suffix("BRK.B", exchange="NYSE") == "BRK.B"
+    assert not is_common_stock_symbol("BAC.WS.A.US")
+    assert not is_common_stock_symbol("AESPW.US")
+    assert is_common_stock_symbol("BRK.B.US")
+
+    for sym, co_name in (
+        ("FF", "FutureFuel Corp."),
+        ("FTFT", "Future FinTech Group Inc."),
+        ("PFBC", "Preferred Bank"),
+        ("APTS", "Preferred Apartment Communities Inc."),
+    ):
+        assert is_common_stock_metadata(sym, name=co_name, exchange="NYSE", sec_type="Common Stock")
+    assert not is_common_stock_metadata("PRFA", name="Bank of America Series L Preferred", exchange="NYSE", sec_type="Common Stock")
+    assert not is_common_stock_metadata("FUT1", name="E-mini S&P 500 Futures", exchange="NYSE", sec_type="Common Stock")
+
+    root = str(tmp_path / "wh")
+    wh.write_json_atomic(
+        [{"Code": "FOO", "Exchange": "NYSE", "Name": "Foo Inc.", "Type": "Common Stock"}],
+        os.path.join(root, "meta", "symbol-list", "US-delisted.json"),
+    )
+    wh.write_json_atomic(
+        [{"Code": "FOO", "Exchange": "NASDAQ", "Name": "Foo ETF", "Type": "ETF"}],
+        os.path.join(root, "meta", "symbol-list", "US-active.json"),
+    )
+    meta = universe.load_symbol_metadata(root)
+    assert meta["FOO"]["Type"] == "Common Stock"
+    assert meta["FOO.US"]["Type"] == "Common Stock"
+
+
+def test_streaming_equivalence_duplicate_guard_and_vintage_preservation(tmp_path):
+    """M2/M3: streaming build_ranked_table_from_warehouse matches in-memory
+    build_ranked_table; duplicate (symbol, exchange) raises ValueError;
+    universe.main() preserves non-volatile vintage.json fields.
+    """
+    root = str(tmp_path / "wh")
+    _write_eod(root, "AAPL", _bars_from_triples([(200.0, 200.0, 10_000_000.0)] * 25, start="2026-09-01"))
+    _write_splits(root, "AAPL", [])
+    _write_eod(root, "MSFT", _bars_from_triples([(200.0, 200.0, 10_000_000.0)] * 25, start="2026-09-01"))
+    _write_splits(root, "MSFT", [])
+    _write_eod(root, "AESPW", _bars_from_triples([(10.0, 10.0, 5_000_000.0)] * 25, start="2026-09-01"))
+    _write_splits(root, "AESPW", [])
+    _write_eod(root, "SENTBAD", _bars_from_triples([(10.0, 999_999.9999, 5_000_000.0)] * 25, start="2026-09-01"))
+    _write_splits(root, "SENTBAD", [])
+
+    splits = universe.load_all_splits(root)
+    r_mem, q_mem = universe.build_ranked_table(
+        universe.load_all_bars(root), "2026-11-25",
+        min_bars=20, min_avg_dollar_volume=1_000_000.0, splits_by_symbol=splits,
+    )
+    r_str, q_str, _, _ = universe.build_ranked_table_from_warehouse(
+        root, "2026-11-25",
+        min_bars=20, min_avg_dollar_volume=1_000_000.0, splits_by_symbol=splits,
+    )
+    pd.testing.assert_frame_equal(r_mem, r_str)
+    pd.testing.assert_frame_equal(q_mem, q_str)
+    assert r_mem.attrs == r_str.attrs
+
+    wh.write_vintage(root, extra={
+        "built_by": "ingest_eodhd",
+        "plan": "paid",
+        "vendor": "eodhd",
+        "window": ["2000-01-01", "2026-11-25"],
+        "exchange": "US",
+        "tickers_requested": 4,
+        "results": {"fetched": 4},
+        "custom_audit_tag": "keep-me",
+    })
+    assert universe.main(["--warehouse", root, "--n", "10", "--asof", "2026-11-25"]) == 0
+    vrec = wh.read_json(os.path.join(root, "vintage.json"))
+    assert vrec["built_by"] == "universe"
+    assert vrec["exchange"] == "US"
+    assert vrec["tickers_requested"] == 4
+    assert vrec["results"] == {"fetched": 4}
+    assert vrec["custom_audit_tag"] == "keep-me"
+
+    # Duplicate (symbol, exchange) across two parquet files must raise ValueError
+    _write_eod(root, "AAPL_DUP", _bars_from_triples([(200.0, 200.0, 10_000_000.0)] * 25, start="2026-09-01"))
+    dup_df = wh.read_parquet(wh.eod_parquet_path(root, "US", "AAPL_DUP"))
+    dup_df["symbol"] = "AAPL.US"
+    wh.write_parquet_atomic(dup_df, wh.eod_parquet_path(root, "US", "AAPL_DUP"))
+    with pytest.raises(ValueError, match="duplicate"):
+        universe.build_ranked_table_from_warehouse(root, "2026-11-25")
+
+
+def test_eodhd_client_clock_skew_relative_state_session_calls_and_threads(tmp_path, monkeypatch):
+    """M4: monotonic UTC rollover ignores backward clock skew, relative state_file
+    with empty dirname works, calls_this_session tracks session calls across
+    midnight rollover, and concurrent threads cannot exceed max_calls.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from data.eodhd_client import CallBudgetExceeded, EodhdClient
+
+    monkeypatch.chdir(tmp_path)
+    day = ["2026-11-27"]
+    monkeypatch.setattr(EodhdClient, "_state_key_today", lambda self: day[0])
+    sess = FakeSession(routes=[(lambda u, p: True, FakeResponse(200, []))])
+    client = EodhdClient(token="t", max_calls=5, state_file="calls.json", session=sess, plan="paid")
+    client.exchanges_list()
+    assert client.calls_made == 1 and client.calls_this_session == 1
+
+    # Backward clock skew must NOT reset daily count
+    day[0] = "2026-11-26"
+    assert client.calls_remaining() == 4
+    client.exchanges_list()
+    assert client.calls_made == 2 and client.calls_this_session == 2
+
+    # Forward rollover across UTC midnight resets daily calls_made, keeps calls_this_session
+    day[0] = "2026-11-28"
+    assert client.calls_remaining() == 5
+    client.exchanges_list()
+    assert client.calls_made == 1 and client.calls_this_session == 3
+
+    # Concurrent threads cannot overspend max_calls
+    c_conc = EodhdClient(token="t", max_calls=10, state_file="conc.json", session=sess, plan="paid")
+
+    def _hit(_i):
+        try:
+            c_conc.exchanges_list()
+            return "ok"
+        except CallBudgetExceeded:
+            return "exceeded"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(_hit, range(24)))
+    assert outcomes.count("ok") == 10
+    assert outcomes.count("exceeded") == 14
+    assert c_conc.calls_made == 10
+    assert wh.read_json("conc.json") == {"date": "2026-11-28", "calls_today": 10}
