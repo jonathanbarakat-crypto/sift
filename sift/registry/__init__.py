@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS stage_result (
                           -- s3/s5 DSR benchmark (raw n_stratum stays in n_stratum)
     rho_bar     REAL,     -- average inter-trial correlation behind n_eff
     epoch       INTEGER,  -- frozen evaluation epoch the admission N came from
+    detail_json TEXT,     -- v4.4: sanitized canonical JSON of StageResult.detail
     computed_at REAL NOT NULL,
     PRIMARY KEY (trial_id, stage)
 );
@@ -139,6 +140,18 @@ class LedgerError(Exception):
     """Raised on ledger misuse (unknown trial, illegal transition, ...)."""
 
 
+def _sanitize_json_value(obj):
+    """Replace non-finite floats (NaN/inf) with None before canonical JSON
+    serialization so persisted stage detail_json is always strict JSON."""
+    if isinstance(obj, float):
+        return obj if (obj == obj and obj not in (float("inf"), float("-inf"))) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
 def canonical_json(params: dict) -> str:
     return json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
 
@@ -193,18 +206,19 @@ class Ledger:
         rho_bar / epoch, and trial gains the beta flag column. Existing DBs
         get the columns via ALTER TABLE; CREATE TABLE IF NOT EXISTS above
         already has them for new DBs."""
-        existing = {r[1] for r in self.con.execute(
-            "PRAGMA table_info(stage_result)").fetchall()}
-        for col, decl in (("n_eff", "REAL"), ("rho_bar", "REAL"),
-                          ("epoch", "INTEGER")):
-            if col not in existing:
+        with db.transaction(self.con):
+            existing = {r[1] for r in self.con.execute(
+                "PRAGMA table_info(stage_result)").fetchall()}
+            for col, decl in (("n_eff", "REAL"), ("rho_bar", "REAL"),
+                              ("epoch", "INTEGER"), ("detail_json", "TEXT")):
+                if col not in existing:
+                    self.con.execute(
+                        f"ALTER TABLE stage_result ADD COLUMN {col} {decl}")
+            trial_cols = {r[1] for r in self.con.execute(
+                "PRAGMA table_info(trial)").fetchall()}
+            if "beta" not in trial_cols:
                 self.con.execute(
-                    f"ALTER TABLE stage_result ADD COLUMN {col} {decl}")
-        trial_cols = {r[1] for r in self.con.execute(
-            "PRAGMA table_info(trial)").fetchall()}
-        if "beta" not in trial_cols:
-            self.con.execute(
-                "ALTER TABLE trial ADD COLUMN beta INTEGER NOT NULL DEFAULT 0")
+                    "ALTER TABLE trial ADD COLUMN beta INTEGER NOT NULL DEFAULT 0")
         # Multi-family stratum isolation (docs/lead-lag-family-spec.md §5):
         # legacy ledgers keyed stratum_stats by (scope_id) and stratum_epoch by
         # (scope_id, epoch). Recreate with PRIMARY KEY (family, scope_id[, epoch])
@@ -375,6 +389,18 @@ class Ledger:
             raise LedgerError(f"unknown trial_id {trial_id!r} — register it first")
         return row["discoverer_handle"]
 
+    def _trial_params_internal(self, trial_id: str) -> dict:
+        """SERVER-SIDE INTERNAL ONLY (v4.4 §4.2): read parsed params_json so
+        CardMinter can compute the opaque HMAC `connection_key`. Never expose
+        this dict to client-facing payloads, faces, or telemetry."""
+        row = self.con.execute(
+            "SELECT params_json FROM trial WHERE trial_id=?", (trial_id,)
+        ).fetchone()
+        if row is None:
+            raise LedgerError(f"unknown trial_id {trial_id!r} — register it first")
+        raw = row["params_json"]
+        return json.loads(raw) if raw else {}
+
     def trials_for_handle(self, handle: str, limit: int = 100) -> list[Trial]:
         """Return trials registered by `handle`, newest first (no params_json)."""
         rows = self.con.execute(
@@ -410,13 +436,16 @@ class Ledger:
         n_eff: float | None = None,
         rho_bar: float | None = None,
         epoch: int | None = None,
+        detail: dict | None = None,
     ) -> None:
         """Append the result of one gauntlet stage. A stage row may transition
         pending -> pass|fail exactly once; a stage that is not run cannot pass.
 
         sift #59: n_eff / rho_bar / epoch record the admission denominator
         actually used (A.3 independent N + the frozen epoch) alongside the
-        raw n_stratum for audit."""
+        raw n_stratum for audit.
+        v4.4: optional `detail` dict is sanitized and stored in `detail_json`
+        for ledger-backed auditability (t_net, in-horizon PBO, consistency)."""
         if stage not in STAGES:
             raise LedgerError(f"invalid stage {stage!r}")
         if status not in ("pass", "fail"):
@@ -432,15 +461,32 @@ class Ledger:
                 f"stage {stage} of {trial_id} already decided ({row['status']}) —"
                 " append-only"
             )
+        detail_str = (
+            canonical_json(_sanitize_json_value(detail))
+            if detail is not None
+            else None
+        )
         self.con.execute(
             "UPDATE stage_result SET status=?, statistic=?, threshold=?, p_value=?,"
             " n_stratum=?, v_stratum=?, dsr=?, q_bh=?, seed=?, n_eff=?, rho_bar=?,"
-            " epoch=?, computed_at=?"
+            " epoch=?, detail_json=?, computed_at=?"
             " WHERE trial_id=? AND stage=?",
             (status, statistic, threshold, p_value, n_stratum, v_stratum, dsr,
-             q_bh, seed, n_eff, rho_bar, epoch, time.time(), trial_id, stage),
+             q_bh, seed, n_eff, rho_bar, epoch, detail_str, time.time(),
+             trial_id, stage),
         )
         db.maybe_commit(self.con)
+
+    def stage_detail(self, trial_id: str, stage: str) -> dict:
+        """Parse and return the persisted `detail_json` for `(trial_id, stage)`
+        (or `{}` when absent/NULL)."""
+        row = self.con.execute(
+            "SELECT detail_json FROM stage_result WHERE trial_id=? AND stage=?",
+            (trial_id, stage),
+        ).fetchone()
+        if row is None or not row["detail_json"]:
+            return {}
+        return json.loads(row["detail_json"])
 
     def stages(self, trial_id: str) -> list[sqlite3.Row]:
         return self.con.execute(

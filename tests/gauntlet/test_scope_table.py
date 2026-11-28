@@ -36,7 +36,7 @@ def test_scope_T_covers_every_registered_production_scope_id():
     """scope_T() must succeed for every registered production scope id
     (first_run.SOURCES[*]["default_scope"] and first_run.SCOPE_ID)."""
     ids = _registered_production_scope_ids()
-    assert "free_1y_top1k" in ids, "engine default production scope id missing from test fixture"
+    assert "horizon_5y_top1k" in ids, "engine default production scope id missing from test fixture"
     for sid in ids:
         T = cfg.scope_T(sid)                      # must NOT raise
         assert isinstance(T, int) and T > 0, f"scope_T({sid!r}) = {T!r}, expected positive int"

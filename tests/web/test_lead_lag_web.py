@@ -187,7 +187,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
                 "family": "lead_lag",
                 "slot_a": {"kind": "symbol", "value": "LEAD1"},
                 "slot_b": {"kind": "symbol", "value": "FOLL1"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
                 "lag_bars": 1,
                 "formation": 120,
                 "open_z": 1.5,
@@ -212,7 +212,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
                 "family": "lead_lag",
                 "slot_a": {"kind": "symbol", "value": "FOLL1"},
                 "slot_b": {"kind": "symbol", "value": "LEAD1"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
                 "lag_bars": 1,
                 "formation": 120,
                 "open_z": 1.5,
@@ -260,7 +260,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
                 "family": "lead_lag",
                 "slot_a": {"kind": "symbol", "value": "LEAD1"},
                 "slot_b": {"kind": "random", "subspace": "energy"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
                 "lag_bars": 2,
                 "formation": 120,
                 "open_z": 1.5,
@@ -281,7 +281,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
                 "family": "lead_lag",
                 "slot_a": {"kind": "random", "subspace": "all"},
                 "slot_b": {"kind": "random", "subspace": "all"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
                 "lag_bars": 5,
                 "formation": 120,
                 "open_z": 1.5,
@@ -303,7 +303,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
                 "family": "lead_lag",
                 "slot_a": {"kind": "random", "subspace": "technology"},
                 "slot_b": {"kind": "random", "subspace": "energy"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
                 "lag_bars": 1,
                 "formation": 120,
                 "open_z": 1.5,
@@ -319,7 +319,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
             json={
                 "family": "pairs",
                 "candidate_id": "example-lead-lag-directed",
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_mis.status_code == 400
@@ -328,7 +328,7 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
             json={
                 "family": "lead_lag",
                 "candidate_id": "example-pair-cointegrated",
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_mis2.status_code == 400
@@ -387,19 +387,19 @@ def test_c3_holdout_never_leaks_into_s5_full_prices(tmp_path):
     (wh_dir / "universe").mkdir(parents=True, exist_ok=True)
     cat = PairCatalog(warehouse_dir=wh_dir, allow_synthetic_examples=False, require_pit_universe=False)
     assert cat._wh_holdout_start == REGISTRY_DEPTH_BARS - HOLDOUT_BARS
-    pin_p = cat._build_warehouse_pair_input(0, 1, scope_id="free_5y_top1k", formation=60, open_z=2.0, close_z=0.5)
-    pin_ll = cat._build_warehouse_lead_lag_input(0, 1, scope_id="free_5y_top1k", lag_bars=1, formation=120, open_z=1.5)
+    pin_p = cat._build_warehouse_pair_input(0, 1, scope_id="horizon_5y_top1k", formation=60, open_z=2.0, close_z=0.5)
+    pin_ll = cat._build_warehouse_lead_lag_input(0, 1, scope_id="horizon_5y_top1k", lag_bars=1, formation=120, open_z=1.5)
     assert pin_p.full_prices is None and pin_ll.full_prices is None
 
-    # 2. 4284 total bars (4032 disc + 252 holdout) -> S5 receives strictly 4032 bars (no holdout)
+    # 2. 6552 total bars (6300 disc + 252 holdout) -> full_prices excludes holdout (strictly 6300 bars)
     wh_dir2 = tmp_path / "wh_4284"
-    dates2 = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2006-01-02", periods=REGISTRY_DEPTH_BARS + HOLDOUT_BARS)]
+    dates2 = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2000-01-03", periods=REGISTRY_DEPTH_BARS + HOLDOUT_BARS)]
     for s in syms:
         _write_eod(wh_dir2, s, dates2, 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, len(dates2)))))
     (wh_dir2 / "universe").mkdir(parents=True, exist_ok=True)
     cat2 = PairCatalog(warehouse_dir=wh_dir2, allow_synthetic_examples=False, require_pit_universe=False)
-    pin_p2 = cat2._build_warehouse_pair_input(0, 1, scope_id="free_5y_top1k", formation=60, open_z=2.0, close_z=0.5)
-    pin_ll2 = cat2._build_warehouse_lead_lag_input(0, 1, scope_id="free_5y_top1k", lag_bars=1, formation=120, open_z=1.5)
+    pin_p2 = cat2._build_warehouse_pair_input(0, 1, scope_id="horizon_5y_top1k", formation=60, open_z=2.0, close_z=0.5)
+    pin_ll2 = cat2._build_warehouse_lead_lag_input(0, 1, scope_id="horizon_5y_top1k", lag_bars=1, formation=120, open_z=1.5)
     assert pin_p2.full_prices is not None and pin_p2.full_prices.shape[0] == REGISTRY_DEPTH_BARS
     assert pin_ll2.full_prices is not None and pin_ll2.full_prices.shape[0] == REGISTRY_DEPTH_BARS
     assert pin_ll2.full_market_returns is not None and pin_ll2.full_market_returns.shape[0] == REGISTRY_DEPTH_BARS
@@ -435,7 +435,7 @@ def test_lead_lag_kill_switch_fails_closed(tmp_path, monkeypatch):
                 "family": "lead_lag",
                 "slot_a": {"kind": "symbol", "value": "LEAD1"},
                 "slot_b": {"kind": "symbol", "value": "FOLL1"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
                 "lag_bars": 1,
                 "formation": 120,
                 "open_z": 1.5,
@@ -447,7 +447,7 @@ def test_lead_lag_kill_switch_fails_closed(tmp_path, monkeypatch):
             "/api/mining/runs",
             json={
                 "candidate_id": "example-lead-lag-directed",
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_ex.status_code == 503

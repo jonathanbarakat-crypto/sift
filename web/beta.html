@@ -105,7 +105,7 @@
         <div id="tab-mine">
           <div class="dash-grid">
             <div class="panel-box">
-              <p class="eyebrow">Server-side gauntlet · S5 full-depth check runs automatically</p>
+              <p class="eyebrow">Server-side gauntlet · Multi-horizon (5Y / 10Y / 15Y / 25Y)</p>
               <h2 style="margin-top: 6px;">Hypothesis &amp; Mining Builder</h2>
               <p class="serif" style="color: var(--ink-dim); font-size: 0.95rem;" id="mine-candidates-line"></p>
 
@@ -136,13 +136,13 @@
                   <span class="mono fine-print" style="margin: 0;" id="slot-subspace-meta"></span>
                 </div>
                 <p class="fine-print serif" style="margin: 0;" id="slot-mode-summary">
-                  Mode derives automatically from Slot A and Slot B with zero hidden pre-screening. S5 full-depth check runs automatically.
+                  Mode derives automatically from Slot A and Slot B with zero hidden pre-screening. Runs S0–S4 with in-horizon CSCV PBO and sub-window consistency.
                 </p>
               </div>
 
               <div class="config-grid">
                 <div>
-                  <label class="field-label" for="scope-select">Scope</label>
+                  <label class="field-label" for="scope-select">Horizon</label>
                   <select class="input mono" id="scope-select"></select>
                 </div>
                 <div>
@@ -178,7 +178,7 @@
               <div class="ceremony-bar">
                 <div class="ceremony-seg" id="seg-flicker"><strong>1 · Flicker</strong>S0–S2 screen &amp; permutation null</div>
                 <div class="ceremony-seg" id="seg-amber"><strong>2 · Amber control</strong>S4 walk-forward &amp; S3 DSR/BH</div>
-                <div class="ceremony-seg" id="seg-s5"><strong>3 · Automatic S5</strong>Full-depth registry validation</div>
+                <div class="ceremony-seg" id="seg-s5"><strong>3 · Horizon validation</strong>CSCV PBO &amp; sub-window consistency</div>
               </div>
 
               <div class="stages" id="live-stages">
@@ -187,7 +187,6 @@
                 <span class="stage pending">S2 pending</span>
                 <span class="stage pending">S4 pending</span>
                 <span class="stage pending">S3 pending</span>
-                <span class="stage pending">S5 pending</span>
               </div>
 
               <div id="live-verdict" class="verdict-box hidden">

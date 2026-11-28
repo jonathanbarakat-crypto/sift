@@ -41,7 +41,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
+import math
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -72,8 +72,10 @@ CREATE TABLE IF NOT EXISTS deck (
     scope_id           TEXT NOT NULL,
     size               INTEGER NOT NULL,          -- bucket size K (member cards)
     sector             TEXT NOT NULL,             -- GICS bucket label or "all"
-    family_mix         TEXT NOT NULL,             -- canonical JSON list, e.g. ["lead_lag","pairs"]
-    kind               TEXT NOT NULL DEFAULT 'ranked',   -- ranked|custom
+    family_mix              TEXT NOT NULL,        -- canonical JSON list, e.g. ["lead_lag","pairs"]
+    horizon                 TEXT NOT NULL DEFAULT 'mixed', -- v4.4: mixed|5y|10y|15y|25y
+    effective_horizon_years INTEGER,              -- v4.4: min(horizon_years) across member cards
+    kind                    TEXT NOT NULL DEFAULT 'ranked',   -- ranked|custom
     member_card_ids    TEXT NOT NULL,             -- canonical JSON list of card ids (HMAC ids, no symbols)
     rank               TEXT,                      -- F|D|C|B|A|S for ranked decks; NULL for custom
     owner_handle       TEXT NOT NULL,             -- non-transferable
@@ -106,11 +108,12 @@ def canonical_json(obj) -> str:
 
 
 def bucket_config(*, size: int, sector: str = gcfg.DECK_SECTOR_ALL,
-                  family_mix=("pairs",)) -> dict:
-    """One bucket of the fixed grid. `size` in DECK_BUCKET_SIZES, `sector`
-    in ("all",) + GICS_SECTORS, family_mix a non-empty subset of DECK_FAMILIES
-    (mixing allowed). Validated fail-closed: anything outside the grid raises
-    DeckError — no free-form sizes."""
+                  family_mix=("pairs",),
+                  horizon: str = gcfg.DECK_HORIZON_MIXED) -> dict:
+    """One bucket of the fixed v4.4 grid: `size` in DECK_BUCKET_SIZES,
+    `sector` in ("all",) + GICS_SECTORS, `family_mix` a non-empty subset of
+    DECK_FAMILIES (mixing allowed), `horizon` in DECK_HORIZONS
+    ("mixed", "5y", "10y", "15y", "25y"). Validated fail-closed."""
     if size not in gcfg.DECK_BUCKET_SIZES:
         raise DeckError(f"bucket size {size!r} not in the fixed grid {gcfg.DECK_BUCKET_SIZES}")
     if sector != gcfg.DECK_SECTOR_ALL and sector not in GICS_SECTORS:
@@ -118,23 +121,25 @@ def bucket_config(*, size: int, sector: str = gcfg.DECK_SECTOR_ALL,
     fams = tuple(sorted(set(family_mix)))
     if not fams or any(f not in gcfg.DECK_FAMILIES for f in fams):
         raise DeckError(f"family_mix {family_mix!r} must be a non-empty subset of {gcfg.DECK_FAMILIES}")
-    return {"size": int(size), "sector": sector, "family_mix": list(fams)}
+    h = str(horizon).strip().lower()
+    if h not in gcfg.DECK_HORIZONS:
+        raise DeckError(f"horizon {horizon!r} not in the fixed grid {gcfg.DECK_HORIZONS}")
+    return {"size": int(size), "sector": sector, "family_mix": list(fams), "horizon": h}
 
 
 def enumerate_buckets() -> list[dict]:
-    """The FULL fixed bucket grid: sizes x sectors x family mixes.
+    """The FULL fixed v4.4 bucket grid: sizes x sectors x family mixes x horizons.
 
-    Family mixes enumerated: the single-family buckets plus the mixed
-    bucket (all families) — the grid is finite and enumerable, so the
-    registry can enumerate every ranked deck config without free-form
-    sizes. All buckets are free-tier."""
+    All buckets are free-tier (never pay-gated)."""
     sectors = (gcfg.DECK_SECTOR_ALL,) + GICS_SECTORS
     mixes = [(f,) for f in gcfg.DECK_FAMILIES] + [tuple(sorted(gcfg.DECK_FAMILIES))]
     out = []
     for size in gcfg.DECK_BUCKET_SIZES:
         for sector in sectors:
             for mix in mixes:
-                out.append(bucket_config(size=size, sector=sector, family_mix=mix))
+                for horizon in gcfg.DECK_HORIZONS:
+                    out.append(bucket_config(size=size, sector=sector,
+                                             family_mix=mix, horizon=horizon))
     return out
 
 
@@ -162,26 +167,12 @@ def deck_dedupe_key(scope_id: str, config: dict, data_vintage_hash: str) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def _default_secret() -> bytes:
-    """Server-side HMAC secret for deck ids (same posture as cards)."""
-    env = os.environ.get("SIFT_DECK_HMAC_SECRET")
-    if env:
-        return env.encode()
-    envf = os.environ.get("SIFT_CARD_HMAC_SECRET")
-    if envf:
-        return envf.encode()
-    path = Path(os.environ.get("SIFT_CARD_HMAC_SECRET_FILE", ".card-hmac-secret"))
-    if path.exists():
-        return path.read_bytes().strip()
-    if os.environ.get("SIFT_ENV", "dev") == "production":
-        raise RuntimeError(
-            "no deck HMAC secret configured in production: set SIFT_DECK_HMAC_SECRET"
-            " or SIFT_CARD_HMAC_SECRET — refusing to mint with an ephemeral secret"
-        )
-    import sys
-    print("WARNING: sift decks using ephemeral dev HMAC secret "
-          "(set SIFT_DECK_HMAC_SECRET for real deployments)", file=sys.stderr)
-    return b"sift-dev-ephemeral-secret-not-for-production"
+def _default_secret(data_dir: Path | None = None) -> bytes:
+    """Server-side HMAC secret for deck ids (delegates to shared card secret
+    loader so production fails closed and dev/test uses 0o600 persistence)."""
+    from sift.cards import _default_secret as _card_secret
+
+    return _card_secret(data_dir=data_dir, env_var="SIFT_DECK_HMAC_SECRET")
 
 
 @dataclass(frozen=True)
@@ -199,35 +190,41 @@ class Deck:
     data_vintage_hash: str
     s6_pass: int | None
     created_at: float
+    horizon: str = gcfg.DECK_HORIZON_MIXED
+    effective_horizon_years: int | None = None
 
 
 def deck_rank_from_stats(dsr: float | None, t_net: float | None,
                          p_perm_corr: float | None, pbo: float | None,
-                         min_trl_ok: bool = True) -> str:
+                         min_trl_ok: bool = True,
+                         *,
+                         scope_id: str | None = None) -> str:
     """Deck ranking F D C B A S — DISTINCT from card tiers. Pure function of
     the pre-registered, ledger-recorded S6 stats only (never payment, never
-    chance). Missing stats never inflate: a None component fails its check.
-
-    - S:  DSR >= 0.99 AND |t_net| >= 4.0 AND p_corr <= 0.01 AND PBO <= 0.5
-    - A:  DSR >= 0.97 AND |t_net| >= 3.5 AND p_corr <= 0.02 AND PBO <= 0.5
-    - B:  DSR >= 0.95 AND |t_net| >= tau AND p_corr <= 0.05 AND PBO <= 0.5
-    - C:  S6 pass (net SR > 0, |t_net| >= tau, MinTRL <= T, PBO <= 0.5)
-    - D:  S6 pass on the research window only (amber telemetry)
-    - F:  no pass (or any missing stat)
-    Beta: the rank is amber telemetry only — never a performance claim.
-    """
+    chance). When `scope_id` is a v4.4 multi-horizon scope, |t_net| hurdles for
+    S/A/B (4.0 / 3.5 / 3.0) scale cleanly via `gcfg.horizon_t_hurdle`."""
     if dsr is None or t_net is None or p_perm_corr is None or pbo is None:
         return "F"
-    if not min_trl_ok or pbo > gcfg.S6_PBO_MAX:
+    if not (
+        math.isfinite(float(dsr))
+        and math.isfinite(float(t_net))
+        and math.isfinite(float(p_perm_corr))
+        and math.isfinite(float(pbo))
+    ):
         return "F"
-    if dsr >= 0.99 and abs(t_net) >= 4.0 and p_perm_corr <= 0.01:
+    if not min_trl_ok or float(pbo) > gcfg.S6_PBO_MAX:
+        return "F"
+    is_h = scope_id is not None and gcfg.is_horizon_scope(scope_id)
+    t_s = gcfg.horizon_t_hurdle(4.0, scope_id) if is_h else 4.0
+    t_a = gcfg.horizon_t_hurdle(3.5, scope_id) if is_h else 3.5
+    t_b = gcfg.horizon_t_hurdle(3.0, scope_id) if is_h else 3.0
+    abs_t = abs(float(t_net))
+    if float(dsr) >= 0.99 and abs_t >= t_s and float(p_perm_corr) <= 0.01:
         return "S"
-    if dsr >= 0.97 and abs(t_net) >= 3.5 and p_perm_corr <= 0.02:
+    if float(dsr) >= 0.97 and abs_t >= t_a and float(p_perm_corr) <= 0.02:
         return "A"
-    if dsr >= 0.95 and abs(t_net) >= 3.0 and p_perm_corr <= 0.05:
+    if float(dsr) >= 0.95 and abs_t >= t_b and float(p_perm_corr) <= 0.05:
         return "B"
-    # C/D split is decided by the caller (production vs research window);
-    # the pure function returns C for any pass below B.
     return "C"
 
 
@@ -256,8 +253,20 @@ class DeckRegistry:
             self.con = db.connect(self.db_path)
             self._owns_con = True
         self.con.executescript(_SCHEMA_SQL)
-        db.maybe_commit(self.con)
-        self._secret = secret if secret is not None else _default_secret()
+        with db.transaction(self.con):
+            cols = {r[1] for r in self.con.execute("PRAGMA table_info(deck)").fetchall()}
+            if "horizon" not in cols:
+                self.con.execute(
+                    "ALTER TABLE deck ADD COLUMN horizon TEXT NOT NULL DEFAULT 'mixed'"
+                )
+            if "effective_horizon_years" not in cols:
+                self.con.execute(
+                    "ALTER TABLE deck ADD COLUMN effective_horizon_years INTEGER"
+                )
+        data_dir = self.db_path.parent if str(self.db_path) != ":memory:" else None
+        self._secret = (
+            secret if secret is not None else _default_secret(data_dir=data_dir)
+        )
 
     def __enter__(self) -> "DeckRegistry":
         return self
@@ -289,55 +298,57 @@ class DeckRegistry:
     # -- registration -------------------------------------------------------------
     def register_ranked(self, *, scope_id: str, config: dict,
                         member_card_ids: list[str], owner_handle: str,
-                        data_vintage_hash: str, now: float | None = None) -> Deck:
+                        data_vintage_hash: str,
+                        effective_horizon_years: int | None = None,
+                        now: float | None = None) -> Deck:
         """Register a RANKED deck (deterministic membership, top-K by card tier
         in bucket, K = bucket size). Dedupe on (scope, bucket config, vintage):
         the identical key returns the existing deck (skip-list semantics) and
         the ledger counts it exactly once. Read-back before returning."""
         self._require_flag(owner_handle)
-        config = bucket_config(size=config["size"], sector=config.get("sector", gcfg.DECK_SECTOR_ALL),
-                               family_mix=config.get("family_mix", ("pairs",)))
+        config = bucket_config(
+            size=config["size"],
+            sector=config.get("sector", gcfg.DECK_SECTOR_ALL),
+            family_mix=config.get("family_mix", ("pairs",)),
+            horizon=config.get("horizon", gcfg.DECK_HORIZON_MIXED),
+        )
         K = config["size"]
         if len(member_card_ids) != K:
             raise DeckError(f"ranked deck membership must be exactly K={K} cards, got {len(member_card_ids)}")
+        eff_h = effective_horizon_years
+        if eff_h is None and config["horizon"] in gcfg.DECK_HORIZON_YEARS:
+            eff_h = gcfg.DECK_HORIZON_YEARS[config["horizon"]]
         return self._register(kind="ranked", scope_id=scope_id, config=config,
                               member_card_ids=member_card_ids,
                               owner_handle=owner_handle,
-                              data_vintage_hash=data_vintage_hash, now=now)
+                              data_vintage_hash=data_vintage_hash,
+                              effective_horizon_years=eff_h, now=now)
 
     def register_custom(self, *, scope_id: str, member_card_ids: list[str],
                         owner_handle: str, data_vintage_hash: str,
+                        effective_horizon_years: int | None = None,
                         now: float | None = None) -> Deck:
         """Register a CUSTOM hand-picked deck: INFORMATIONAL ONLY (amber,
-        unranked — rank stays NULL, unshareable). Membership is arbitrary
-        (any size), which is exactly why it can never be ranked: arbitrary
-        C(N,k) selections enable try-until-it-passes. Read-back before
-        returning.
-
-        Identity: the canonical MEMBERSHIP HASH (sorted, deduped
-        member_card_ids) is part of the custom config, so it is part of the
-        dedupe key (scope, config, vintage). Distinct memberships get
-        distinct deck_ids — every attempt is visible to the S6 stratum
-        multiplicity correction (stratum_n) and every deck row stores the
-        exact membership its trials ran on (provenance). Identical
-        membership (any order) still dedupes to one deck. Custom decks stay
-        out of rankings: kind='custom' keeps rank NULL forever and is
-        never ranked/shared regardless of S6 outcome."""
+        unranked — rank stays NULL, unshareable). Read-back before returning."""
         self._require_flag(owner_handle)
         if not member_card_ids:
             raise DeckError("custom deck needs at least one card")
         members = sorted(set(member_card_ids))
         config = {"size": len(members), "sector": gcfg.DECK_SECTOR_ALL,
-                  "family_mix": ["custom"], "custom": True,
-                  "membership_hash": membership_hash(members)}
+                  "family_mix": ["custom"], "horizon": gcfg.DECK_HORIZON_MIXED,
+                  "custom": True, "membership_hash": membership_hash(members)}
         return self._register(kind="custom", scope_id=scope_id, config=config,
                               member_card_ids=members,
                               owner_handle=owner_handle,
-                              data_vintage_hash=data_vintage_hash, now=now)
+                              data_vintage_hash=data_vintage_hash,
+                              effective_horizon_years=effective_horizon_years,
+                              now=now)
 
     def _register(self, *, kind: str, scope_id: str, config: dict,
                   member_card_ids: list[str], owner_handle: str,
-                  data_vintage_hash: str, now: float | None = None) -> Deck:
+                  data_vintage_hash: str,
+                  effective_horizon_years: int | None = None,
+                  now: float | None = None) -> Deck:
         ch = config_hash_of(config)
         key = deck_dedupe_key(scope_id, config, data_vintage_hash)
         existing = self.con.execute(
@@ -349,14 +360,17 @@ class DeckRegistry:
             return self.get_deck(existing["deck_id"])   # read-back
         deck_id = self.deck_id_for(scope_id, config, data_vintage_hash)
         now = time.time() if now is None else now
+        horizon = str(config.get("horizon", gcfg.DECK_HORIZON_MIXED))
         self.con.execute(
             "INSERT INTO deck (deck_id, canonical_config, config_hash, scope_id,"
-            " size, sector, family_mix, kind, member_card_ids, rank, owner_handle,"
+            " size, sector, family_mix, horizon, effective_horizon_years,"
+            " kind, member_card_ids, rank, owner_handle,"
             " data_vintage_hash, s6_pass, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (deck_id, canonical_json(config), ch, scope_id, int(config["size"]),
              config.get("sector", gcfg.DECK_SECTOR_ALL),
-             canonical_json(config.get("family_mix", [])), kind,
+             canonical_json(config.get("family_mix", [])),
+             horizon, effective_horizon_years, kind,
              canonical_json(sorted(member_card_ids)),
              None if kind == "custom" else "F",   # ranked starts unranked-at-F until S6 sets it
              owner_handle, data_vintage_hash, None, now),
@@ -364,6 +378,8 @@ class DeckRegistry:
         db.maybe_commit(self.con)
         self.record_event(deck_id, "deck_register",
                           {"kind": kind, "scope_id": scope_id, "config": config,
+                           "horizon": horizon,
+                           "effective_horizon_years": effective_horizon_years,
                            "dedupe_key": key, "K": len(member_card_ids)},
                           now=now)
         return self.get_deck(deck_id)               # read-back
@@ -378,10 +394,17 @@ class DeckRegistry:
         self._require_flag(handle)
         deck = self.get_deck(deck_id)
         now = time.time() if now is None else now
-        self.con.execute(
-            "UPDATE deck SET s6_pass=?, s6_detail_json=? WHERE deck_id=?",
-            (1 if passed else 0, canonical_json(detail), deck_id),
-        )
+        eff_h = detail.get("effective_horizon_years")
+        if eff_h is not None:
+            self.con.execute(
+                "UPDATE deck SET s6_pass=?, s6_detail_json=?, effective_horizon_years=? WHERE deck_id=?",
+                (1 if passed else 0, canonical_json(detail), int(eff_h), deck_id),
+            )
+        else:
+            self.con.execute(
+                "UPDATE deck SET s6_pass=?, s6_detail_json=? WHERE deck_id=?",
+                (1 if passed else 0, canonical_json(detail), deck_id),
+            )
         db.maybe_commit(self.con)
         rank = None
         if deck.kind == "ranked" and passed:
@@ -389,6 +412,7 @@ class DeckRegistry:
                 detail.get("dsr"), detail.get("t_net"),
                 detail.get("p_perm_corr", detail.get("p_perm")), detail.get("pbo"),
                 min_trl_ok=bool(detail.get("min_trl_ok", True)),
+                scope_id=detail.get("effective_scope_id") or deck.scope_id,
             )
             if rank == "F":
                 # passed the S6 bar but below the B evidence bar -> C
@@ -471,6 +495,7 @@ class DeckRegistry:
         ).fetchone()[0]
 
     def _to_deck(self, row: sqlite3.Row) -> Deck:
+        keys = row.keys()
         return Deck(
             deck_id=row["deck_id"], scope_id=row["scope_id"],
             config_hash=row["config_hash"], size=row["size"],
@@ -479,6 +504,12 @@ class DeckRegistry:
             rank=row["rank"], owner_handle=row["owner_handle"],
             data_vintage_hash=row["data_vintage_hash"],
             s6_pass=row["s6_pass"], created_at=row["created_at"],
+            horizon=(row["horizon"] if "horizon" in keys else gcfg.DECK_HORIZON_MIXED),
+            effective_horizon_years=(
+                row["effective_horizon_years"]
+                if "effective_horizon_years" in keys
+                else None
+            ),
         )
 
     def assert_owned(self, deck_id: str, handle: str) -> Deck:

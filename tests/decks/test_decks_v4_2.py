@@ -111,13 +111,17 @@ def test_bucket_grid_is_fixed_and_enumerable():
     buckets = enumerate_buckets()
     n_sectors = 1 + len(GICS_SECTORS)
     n_mixes = len(gcfg.DECK_FAMILIES) + 1  # singles + mixed
-    assert len(buckets) == len(gcfg.DECK_BUCKET_SIZES) * n_sectors * n_mixes
+    n_horizons = len(gcfg.DECK_HORIZONS)
+    assert len(buckets) == len(gcfg.DECK_BUCKET_SIZES) * n_sectors * n_mixes * n_horizons
     sizes = {b["size"] for b in buckets}
     assert sizes == {5, 10, 20, 50, 100}
+    horizons = {b["horizon"] for b in buckets}
+    assert horizons == set(gcfg.DECK_HORIZONS)
     for b in buckets:
         assert b["sector"] == "all" or b["sector"] in GICS_SECTORS
         assert set(b["family_mix"]) <= set(gcfg.DECK_FAMILIES)
         assert b["family_mix"]
+        assert b["horizon"] in gcfg.DECK_HORIZONS
 
 
 def test_bucket_config_rejects_free_form_sizes_fail_closed():

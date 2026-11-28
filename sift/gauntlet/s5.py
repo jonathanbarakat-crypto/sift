@@ -111,6 +111,34 @@ def valid_window_slice(mask: np.ndarray) -> tuple[int, int]:
     return start, start + first_bad_rel
 
 
+def common_valid_window(
+    mask: np.ndarray,
+    *,
+    require_active_end: bool = False,
+) -> tuple[int, int]:
+    """Trailing contiguous `(start, end)` bar overlap across valid legs without
+    reading post-delist bars.
+
+    Finds the contiguous valid run ending at the final valid bar (`last_ok`),
+    so a late-listing partner yields its trailing common window up to
+    `last_ok + 1` rather than starting before listing. When
+    `require_active_end=True`, fails closed with `(0, 0)` if the pair is not
+    valid on the terminal discovery bar itself."""
+    m = np.asarray(mask, dtype=bool)
+    if m.size == 0:
+        return 0, 0
+    row_ok = m if m.ndim == 1 else np.all(m, axis=1)
+    T = int(row_ok.shape[0])
+    if T == 0 or not bool(np.any(row_ok)):
+        return 0, 0
+    if require_active_end and not bool(row_ok[-1]):
+        return 0, 0
+    last_ok = T - 1 if bool(row_ok[-1]) else int(np.flatnonzero(row_ok)[-1])
+    bad_before = np.flatnonzero(~row_ok[: last_ok + 1])
+    start = int(bad_before[-1]) + 1 if bad_before.size else 0
+    return start, last_ok + 1
+
+
 def valid_returns(prices: np.ndarray, delist_idx: np.ndarray | None = None,
                   mask: np.ndarray | None = None) -> np.ndarray:
     """Log returns with post-delist cells set to NaN (never zero-filled — a

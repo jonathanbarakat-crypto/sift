@@ -80,6 +80,7 @@ FORBIDDEN_RESPONSE_KEYS = frozenset(
         "token_hash",
         "invite_code_hash",
         "secret",
+        "connection_key",
     }
 )
 
@@ -114,12 +115,15 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
     }),
     "history_status": frozenset({
         "ok",
+        "full_depth",
+        "listing_limited",
         "deeper_available",
         "insufficient",
         "active",
         "delisted",
         "unknown",
     }),
+    "horizon_badge": frozenset({"5Y", "10Y", "15Y", "25Y"}),
     "verdict": frozenset({"pending", "killed", "survivor"}),
     "status": frozenset({
         "running",
@@ -209,6 +213,10 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
         "research_5y_top1k",
         "synthetic_1y",
         "synthetic_5y",
+        "synthetic_horizon_5y",
+        "synthetic_horizon_10y",
+        "synthetic_horizon_15y",
+        "synthetic_horizon_25y",
         "synthetic_registry_depth",
         "horizon_5y_top1k",
         "horizon_10y_top1k",
@@ -223,6 +231,10 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
         "research_5y_top1k",
         "synthetic_1y",
         "synthetic_5y",
+        "synthetic_horizon_5y",
+        "synthetic_horizon_10y",
+        "synthetic_horizon_15y",
+        "synthetic_horizon_25y",
         "synthetic_registry_depth",
         "horizon_5y_top1k",
         "horizon_10y_top1k",
@@ -237,6 +249,10 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
         "research_5y_top1k",
         "synthetic_1y",
         "synthetic_5y",
+        "synthetic_horizon_5y",
+        "synthetic_horizon_10y",
+        "synthetic_horizon_15y",
+        "synthetic_horizon_25y",
         "synthetic_registry_depth",
         "horizon_5y_top1k",
         "horizon_10y_top1k",
@@ -276,8 +292,9 @@ _OPAQUE_ID_REGEXES: dict[str, re.Pattern[str]] = {
     "session_token": re.compile(r"^[A-Za-z0-9_-]{24,128}$"),
     "run_id": re.compile(r"^run-(?:[0-9a-f]{6,48}|orphan-\d+)$"),
     "trial_id": re.compile(r"^trial-[0-9a-z-]{1,64}$"),
-    "card_id": re.compile(r"^card-[0-9a-f]{4,64}$"),
+    "card_id": re.compile(r"^card-[0-9a-f]{4,64}(?::g\d+)?$"),
     "connection_id": re.compile(r"^conn-(?:v\d+-)?[0-9a-f]{6,64}$"),
+    "connection_group_key": re.compile(r"^cgrp-v\d+-[0-9a-f]{6,64}$"),
     "removed": re.compile(r"^conn-(?:v\d+-)?[0-9a-f]{6,64}$"),
     "candidate_id": re.compile(
         r"^(?:example-(?:pair|lead-lag)-[a-z0-9-]+|slot-(?:direct|anchored|uniform_random)|cand-[0-9a-f]{6,64}|wh-[0-9a-f]{6,64})$"

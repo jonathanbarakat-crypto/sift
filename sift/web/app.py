@@ -41,7 +41,6 @@ import json
 import math
 import os
 import queue
-import secrets
 import sqlite3
 import threading
 from collections.abc import Collection
@@ -56,6 +55,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 
 from sift import flags
 from sift.cards import CardError
+from sift.cards import _default_secret as _default_card_secret
 from sift.cards import copy as card_copy
 from sift.cards.face import FaceError
 from sift.cards.notify import MODE_DIGEST, NotifyError
@@ -87,6 +87,7 @@ from sift.web.mining import (
     ALLOWED_FORMATIONS,
     ALLOWED_OPEN_Z,
     ALLOWED_SCOPES,
+    DEFAULT_SCOPE,
     LEAD_LAG_ALLOWED_FORMATIONS,
     LEAD_LAG_ALLOWED_LAGS,
     LEAD_LAG_ALLOWED_OPEN_Z,
@@ -315,10 +316,7 @@ class BetaRuntime:
         self.card_secret = (
             card_secret
             if card_secret is not None
-            else (
-                os.environ.get("SIFT_CARD_HMAC_SECRET", "").encode("utf-8")
-                or secrets.token_bytes(32)
-            )
+            else _default_card_secret(data_dir=self.data_dir)
         )
         self.allow_synthetic_examples = allow_synthetic_examples
         self.s2_B = int(s2_B)
@@ -526,12 +524,25 @@ def _user_dict(user: BetaUser) -> dict[str, Any]:
     }
 
 
-def _card_summary(card, vault_state: str | None) -> dict[str, Any]:
+def _card_summary(
+    card,
+    vault_state: str | None,
+    *,
+    owner_group_key: str | None = None,
+) -> dict[str, Any]:
     return {
         "card_id": card.card_id,
+        "connection_group_key": owner_group_key,
         "trial_id": card.trial_id,
         "family": card.family,
         "scope_id": card.scope_id,
+        "horizon_years": card.horizon_years,
+        "history_status": card.history_status,
+        "available_horizons": (
+            list(card.available_horizons)
+            if card.available_horizons is not None
+            else None
+        ),
         "survivor_class": card.survivor_class,
         "kind": card.kind,
         "ghost_no": card.ghost_no if (card.ghost_no or 0) > 0 else None,
@@ -895,6 +906,7 @@ def create_app(
             "ok": True,
             "candidates": items,
             "subspaces": runtime.catalog.subspaces_public(),
+            "subspaces_by_horizon": runtime.catalog.subspaces_by_horizon(),
             "warehouse_ready": runtime.catalog.has_warehouse,
             "mining_modes": list(MINING_MODES),
             "allowed_families": allowed_families,
@@ -906,6 +918,17 @@ def create_app(
             },
             "universe": runtime.catalog.universe_summary(),
             "allowed_scopes": list(ALLOWED_SCOPES),
+            "horizons": [
+                {
+                    "scope_id": sid,
+                    "years": cfg.HORIZON_YEARS[sid],
+                    "label": f"{cfg.HORIZON_YEARS[sid]}Y",
+                    "window_bars": cfg.SCOPE_T[sid],
+                    "t_silver_gold": round(cfg.horizon_t_hurdle(cfg.S4_T_NET_FULL, sid), 3),
+                    "t_platinum": round(cfg.horizon_t_hurdle(4.0, sid), 3),
+                }
+                for sid in ALLOWED_SCOPES
+            ],
             "allowed_formations": list(ALLOWED_FORMATIONS),
             "allowed_open_z": list(ALLOWED_OPEN_Z),
             "allowed_close_z": list(ALLOWED_CLOSE_Z),
@@ -982,7 +1005,7 @@ def create_app(
                 example=raw_example,
                 slot_a=raw_slot_a,
                 slot_b=raw_slot_b,
-                scope_id=str(body.get("scope_id", "free_5y_top1k")),
+                scope_id=str(body.get("scope_id", DEFAULT_SCOPE)),
                 formation=None if raw_form is None else int(raw_form),
                 open_z=None if raw_open_z is None else float(raw_open_z),
                 close_z=None if raw_close_z is None else float(raw_close_z),
@@ -1239,7 +1262,13 @@ def create_app(
                     if c.card_id in vault_ids
                     else ("archive" if c.card_id in archive_ids else "unassigned")
                 )
-                item = _card_summary(c, vstate)
+                item = _card_summary(
+                    c,
+                    vstate,
+                    owner_group_key=runtime.card_layer.cards.owner_connection_group_key(
+                        c.connection_key, user.user_id
+                    ),
+                )
                 item["face"] = runtime.mining.render_owned_face_or_none(
                     c.card_id, user.user_id
                 )
@@ -1405,9 +1434,36 @@ def create_app(
         hint = _onboarding_payload(handle=user.user_id)["hit_loop_hint"]
         return _json({
             "ok": True,
-            "vault": [_card_summary(c, "vault") for c in vault_cards],
-            "archive": [_card_summary(c, "archive") for c in archive_cards],
-            "unassigned": [_card_summary(c, "unassigned") for c in unassigned],
+            "vault": [
+                _card_summary(
+                    c,
+                    "vault",
+                    owner_group_key=runtime.card_layer.cards.owner_connection_group_key(
+                        c.connection_key, user.user_id
+                    ),
+                )
+                for c in vault_cards
+            ],
+            "archive": [
+                _card_summary(
+                    c,
+                    "archive",
+                    owner_group_key=runtime.card_layer.cards.owner_connection_group_key(
+                        c.connection_key, user.user_id
+                    ),
+                )
+                for c in archive_cards
+            ],
+            "unassigned": [
+                _card_summary(
+                    c,
+                    "unassigned",
+                    owner_group_key=runtime.card_layer.cards.owner_connection_group_key(
+                        c.connection_key, user.user_id
+                    ),
+                )
+                for c in unassigned
+            ],
             "capacity": {
                 "used": len(vault_cards),
                 "share_slots": share_slots,

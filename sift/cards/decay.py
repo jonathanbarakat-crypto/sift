@@ -128,25 +128,27 @@ PLATINUM_DSR, PLATINUM_T_NET_ALIAS, PLATINUM_P_PERM = 0.99, 4.0, 0.01
 MINT_T_FULL = gcfg.SCOPE_T[gcfg.S5_SCOPE]   # 4032
 
 
-def window_t_hurdle(t_net_full_bar: float, window_bars: int) -> float:
-    """Window-length-INVARIANT form of a full-depth t bar (soundness #5).
+def window_t_hurdle(
+    t_net_full_bar: float,
+    window_bars: int,
+    *,
+    scope_id: str | None = None,
+) -> float:
+    """Horizon-matched live-window t hurdle (v4.4 §4.3 / Decision #4 3b).
 
-    t_T = sr_ann * sqrt(T / BARS_PER_YEAR), so a full-depth bar
-    |t_full| >= B at T = MINT_T_FULL is equivalent, on ANY window of length
-    T_win, to
-
-        |t_win| >= B * sqrt(T_win / MINT_T_FULL)
-              <=> |sr_ann| >= B * sqrt(BARS_PER_YEAR / MINT_T_FULL)
-
-    The annSR form is the fully window-length-invariant statement of the
-    mint bar: platinum 4.0 -> annSR >= 1.0, silver 3.0 -> annSR >= 0.75, at
-    ANY window length. Comparing a 252-bar window's RAW t against the raw
-    full-depth bar 4.0 would demand annSR ~4.0 — ~4x stricter than mint —
-    which is the defect (hermes-tasks #181 finding #5): genuine edges
-    essentially never upgraded. At T_win == MINT_T_FULL the raw bar is
-    returned verbatim, so full-depth windows are not weakened.
+    When `scope_id` is a canonical multi-horizon scope (`horizon_{5,10,15,25}y*`),
+    scales that horizon's own mint hurdle by `sqrt(window_bars / scope_T(scope_id))`
+    so the 12m (252-bar) live-window bar matches the card's own horizon mint
+    Sharpe (0.60/0.80 at 25Y, 0.81/1.08 at 15Y, 1.04/1.39 at 10Y, 1.67/2.23 at 5Y).
+    Legacy non-horizon scopes preserve the full-depth `MINT_T_FULL=4032` anchor
+    (0.75/1.00 at 252 bars).
     """
-    return t_net_full_bar * math.sqrt(max(int(window_bars), 1) / MINT_T_FULL)
+    w = max(int(window_bars), 1)
+    if scope_id is not None and gcfg.is_horizon_scope(scope_id):
+        base_t = gcfg.horizon_t_hurdle(float(t_net_full_bar), scope_id)
+        scope_bars = gcfg.scope_T(scope_id)
+        return base_t * math.sqrt(w / scope_bars)
+    return float(t_net_full_bar) * math.sqrt(w / MINT_T_FULL)
 
 # Default re-evaluator: re-derive the tier from the card's own
 # pre-registered RAW ledger stats (S2 p_perm, S4 bar, S5 full-depth t_net).
@@ -159,22 +161,26 @@ def window_t_hurdle(t_net_full_bar: float, window_bars: int) -> float:
 
 def default_re_evaluator(card: Card, ledger: Ledger) -> str:
     """Re-evaluate a card's tier from its pre-registered RAW ledger stats.
-    Pure read of stage rows; returns one of CARD_TIERS (v4.2 incl. platinum).
-    DSR is deliberately NOT an input (N-independence, #170).
-
-    soundness #10 note: the stage rows are append-only and never change, so
-    this fallback re-derives the MINT tier and can never downgrade on its own.
-    The engine wires `live_re_evaluator(...)` (below) as the production
-    re_evaluator so the registry pass re-evaluates against FRESH live
-    evidence; this default remains the documented fail-safe fallback when no
-    live series is wired (no-op, never a fabricated change)."""
+    Pure read of stage rows; checks `s3['status'] == 'pass'` (not current N or
+    `s3['dsr']`, keeping decay strictly N-independent per #170) so S3-capped
+    Bronze cards re-evaluate cleanly to `'bronze'`."""
     s2 = ledger.stage(card.trial_id, "s2")
+    s3 = ledger.stage(card.trial_id, "s3")
     s4 = ledger.stage(card.trial_id, "s4")
     s5 = ledger.stage(card.trial_id, "s5")
+    s4_detail = ledger.stage_detail(card.trial_id, "s4")
+    if s3["status"] != "pass":
+        return "bronze"
     return tier_from_stats(
         dsr=None,                       # NOT a tier input (#170) — raw stats only
         t_net_full=s5["statistic"], p_perm=s2["p_value"],
         s4_pass=s4["status"] == "pass", s5_pass=s5["status"] == "pass",
+        scope_id=card.scope_id,
+        t_net=s4_detail.get("t_net"),
+        t_net_robust=s4_detail.get("t_net_robust"),
+        pbo=s4_detail.get("pbo"),
+        consistency_silver_ok=s4_detail.get("consistency_silver_ok"),
+        consistency_platinum_ok=s4_detail.get("consistency_platinum_ok"),
     )
 
 
@@ -212,13 +218,12 @@ def live_re_evaluator(live_returns_fn, *, seed: int = 0,
         ws = _window_stats(r, start=start, end=end,
                            n_stratum=n, v_stratum=v, seed=seed, s2_B=s2_B,
                            family=card.family)
-        # map the window evidence through the pre-registered bars, highest
-        # tier whose bar the window meets (fail-closed on None)
-        if meets_tier_bar(ws, "platinum"):
+        # map the window evidence through the horizon-matched bars (fail-closed on None)
+        if meets_tier_bar(ws, "platinum", scope_id=card.scope_id):
             return "platinum"
-        if meets_tier_bar(ws, "gold"):
+        if meets_tier_bar(ws, "gold", scope_id=card.scope_id):
             return "gold"
-        if meets_tier_bar(ws, "silver"):
+        if meets_tier_bar(ws, "silver", scope_id=card.scope_id):
             return "silver"
         return "bronze"
     return _re
@@ -349,40 +354,38 @@ def _window_stats(returns: np.ndarray, *, start: int, end: int,
     return WindowStats(start, end, d["dsr"], t_net, p_perm)
 
 
-def meets_tier_bar(ws: WindowStats, tier: str) -> bool:
-    """Rule 2: does one annual window meet the pre-registered RAW bar for
-    `tier`? The bar is IDENTICAL to `tier_from_stats` at mint, expressed in
-    WINDOW-LENGTH-INVARIANT terms (soundness #5, hermes-tasks #181): the
-    mint-time bar is a full-depth (MINT_T_FULL-bar) t of 4.0 (platinum) /
-    3.0 (silver), and t scales with sqrt(T), so on a window of
-    `ws.window_end_bar - ws.window_start_bar` bars the equivalent hurdle is
+def meets_tier_bar(
+    ws: WindowStats,
+    tier: str,
+    *,
+    scope_id: str | None = None,
+) -> bool:
+    """Horizon-matched symmetric live-window tier check (v4.4 §4.3 / Decision #4 3b).
 
-        platinum: |t_win| >= 4.0 * sqrt(T_win / MINT_T_FULL)  (1.0 at 252)
-                  AND p_perm <= 0.01
-        silver:   |t_win| >= 3.0 * sqrt(T_win / MINT_T_FULL)  (0.75 at 252)
-                  AND p_perm <= 0.05
-        gold:     p_perm <= 0.01 (unchanged; the S4 scope bar is a
-                  mint-time fact, not re-derivable per live window)
-
-    Equivalently in annualized Sharpe (window-length invariant):
-    platinum |sr_ann| >= 1.0, silver |sr_ann| >= 0.75. At T_win ==
-    MINT_T_FULL the raw bars 4.0 / 3.0 are used verbatim — no weakening.
-    The bars stay RAW and N-INDEPENDENT per #170: `ws.dsr` is ignored here
-    on purpose. Missing stats never qualify."""
+    Each tier requires BOTH the horizon-matched live |t_win| bar AND the
+    permutation p-value bar (including Silver's Sharpe floor on Gold so
+    negative/flat-Sharpe windows cannot qualify for Gold). Missing or
+    non-finite stats fail closed."""
     if ws.t_net_full is None or ws.p_perm is None:
+        return False
+    if not (math.isfinite(float(ws.t_net_full)) and math.isfinite(float(ws.p_perm))):
         return False
     t_win = ws.window_end_bar - ws.window_start_bar
     if tier == "platinum":
-        return (abs(ws.t_net_full) >= window_t_hurdle(PLATINUM_T_NET, t_win)
-                and ws.p_perm <= PLATINUM_P_PERM)
+        return (
+            abs(ws.t_net_full) >= window_t_hurdle(PLATINUM_T_NET, t_win, scope_id=scope_id)
+            and ws.p_perm <= PLATINUM_P_PERM
+        )
     if tier == "gold":
-        # gold's live-window bar is the raw p_perm <= 0.01 line; the S4
-        # scope bar is mint-time only. (Same numeric spirit as pull/31's
-        # gold bar minus DSR so the live-window bar never drifts with N.)
-        return ws.p_perm <= GOLD_P_PERM
+        return (
+            abs(ws.t_net_full) >= window_t_hurdle(SILVER_T_NET, t_win, scope_id=scope_id)
+            and ws.p_perm <= GOLD_P_PERM
+        )
     if tier == "silver":
-        return (abs(ws.t_net_full) >= window_t_hurdle(SILVER_T_NET, t_win)
-                and ws.p_perm <= SILVER_P_PERM)
+        return (
+            abs(ws.t_net_full) >= window_t_hurdle(SILVER_T_NET, t_win, scope_id=scope_id)
+            and ws.p_perm <= SILVER_P_PERM
+        )
     return False
 
 
@@ -516,18 +519,22 @@ def live_window_evaluator(
     preceding = _window_stats(live_returns, start=start - w, end=start,
                               n_stratum=n_stratum, v_stratum=v_stratum,
                               seed=seed, s2_B=s2_B, family=card.family)
-    if not meets_tier_bar(trailing, target):
+    if not meets_tier_bar(trailing, target, scope_id=card.scope_id):
+        hurdle = window_t_hurdle(
+            PLATINUM_T_NET if target == "platinum" else SILVER_T_NET,
+            w,
+            scope_id=card.scope_id,
+        )
         return LiveWindowEvidence(
             eligible=False,
             reason=(f"trailing {w}m live window below the pre-registered "
-                    f"{target} bar (window-length-invariant hurdle |t_win| >= "
-                    f"{window_t_hurdle(PLATINUM_T_NET if target == 'platinum' else SILVER_T_NET, w):.4f} "
-                    f"at {w} bars; |t_net| {trailing.t_net_full}, "
+                    f"{target} bar (horizon-matched hurdle |t_win| >= "
+                    f"{hurdle:.4f} at {w} bars; |t_net| {trailing.t_net_full}, "
                     f"p_perm {trailing.p_perm})"),
             target_tier=target, trailing=trailing, preceding=preceding,
             card_age_bars=age_bars, seed=seed,
         )
-    if not meets_tier_bar(preceding, target):
+    if not meets_tier_bar(preceding, target, scope_id=card.scope_id):
         return LiveWindowEvidence(
             eligible=False,
             reason=(f"preceding {w}m live window below the pre-registered "
