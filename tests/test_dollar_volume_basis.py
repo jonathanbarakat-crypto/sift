@@ -857,7 +857,7 @@ def test_foreign_calendar_positive_us_holiday_and_thin_dormant_us_names(tmp_path
         universe.load_all_bars(root), "2026-11-25",
         splits_by_symbol=universe.load_all_splits(root),
     )
-    assert set(ranked["symbol"]) == {"THINUS.US", "DORMANT.US", "ROGUE2.US"}
+    assert set(ranked["symbol"]) == {"THINUS.US", "DORMANT__seg1.US", "DORMANT.US", "ROGUE2.US"}
     assert list(quarantine["symbol"]) == ["FORHOL.US"]
     assert "foreign_calendar_mismatch" in str(quarantine.loc[0, "reason_codes"])
 

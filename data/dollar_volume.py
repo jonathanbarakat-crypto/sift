@@ -77,9 +77,11 @@ SPLIT_PHANTOM_MIN_ALIGNED_FRAC = 0.35
 SPLIT_PHANTOM_MAX_GAP_DAYS = 14
 
 # Foreign-exchange calendar contamination thresholds (US trading days that are
-# major non-US market holidays: Dec 26 Boxing Day, May 1 Labour Day, plus active
-# trading on US-only market holidays).
+# major non-US market holidays: Dec 26 Boxing Day & UK substitute Boxing Day,
+# May 1 Labour Day, Easter Monday, UK Early May Bank Holiday + VE Day, UK
+# Summer Bank Holiday, plus positive active trading on US-only holidays).
 FOREIGN_CAL_MIN_HOLIDAYS = 3
+FOREIGN_CAL_UK_MIN_HOLIDAYS = 4
 FOREIGN_CAL_MIN_MISS_FRAC = 0.80
 FOREIGN_CAL_MIN_US_HOLIDAYS = 3
 FOREIGN_CAL_MIN_US_HOLIDAY_FRAC = 0.25
@@ -87,6 +89,22 @@ FOREIGN_CAL_MIN_EXCESS_MISS = 0.50
 FOREIGN_CAL_LOCAL_ACTIVITY_DAYS = 3
 FOREIGN_CAL_INTERIOR_SIDE_DAYS = 5
 FOREIGN_CAL_BASELINE_WINDOW_DAYS = 10
+
+# Internal dormancy / ticker-reuse gap threshold (calendar days between
+# consecutive trading bars; catches recycled tickers like WORK/SLW/BFT while
+# leaving wide margin above 9/11 (6d) and Hurricane Sandy (4d) closures).
+MAX_INTERNAL_GAP_CALENDAR_DAYS = 90
+
+# Isolated single-bar volume/DV print-glitch screen (causal rolling 60-bar
+# median; skips initial 20 IPO bars aligned with min_periods so legitimate IPO
+# surges never trip it).
+# Calibrated above genuine S&P 500 inclusions (205x), M&A closes (76x), and
+# meme squeezes (256x–328x) while catching microcap fat-finger prints >= $1B USD.
+SINGLE_BAR_SPIKE_MULT = 500.0
+SINGLE_BAR_SPIKE_MIN_DV_USD = 1_000_000_000.0
+SINGLE_BAR_SPIKE_IPO_GRACE_BARS = 20
+SINGLE_BAR_SPIKE_ROLLING_WINDOW = 60
+SINGLE_BAR_SPIKE_MIN_PERIODS = 20
 
 # Consistency between /api/splits/ and adjusted_close (dividend factor D(t)).
 MAX_ADJ_TO_SPLIT_RATIO = 1.05
@@ -295,6 +313,8 @@ def compute_split_adjusted_dollar_volume(
     splits: list[dict[str, Any]] | None = None,
     *,
     vintage_end: date | str | None = None,
+    price_scale: float = 1.0,
+    fx_to_usd: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute ``(split_factors, split_adjusted_close, dollar_volume)`` for ``df``.
 
@@ -302,6 +322,9 @@ def compute_split_adjusted_dollar_volume(
     (never reads a stale stored ``dollar_volume`` column). Announced future
     splits strictly after ``vintage_end`` (default: ``max(df['date'])``) are
     ignored because the vintage's bars/volume have not yet been restated.
+    ``price_scale`` converts sub-unit quotes (e.g. ``0.01`` for LSE GBX pence)
+    into major currency units and ``fx_to_usd`` converts to USD before
+    computing ``dollar_volume``.
     """
     if df.empty:
         empty = np.empty(0, dtype=np.float64)
@@ -326,7 +349,7 @@ def compute_split_adjusted_dollar_volume(
     )
     factors = cumulative_split_factors(dates, events)
     split_adj_close = close / factors
-    dollar_volume = split_adj_close * volume
+    dollar_volume = split_adj_close * float(price_scale) * float(fx_to_usd) * volume
     return factors, split_adj_close, dollar_volume
 
 
@@ -563,6 +586,53 @@ def _observed_fixed_holiday(year: int, month: int, day: int) -> date:
     return d
 
 
+def _easter_sunday(year: int) -> date:
+    """Gregorian Easter Sunday (Meeus/Jones/Butcher algorithm)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    rem_l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * rem_l) // 451
+    month = (h + rem_l - 7 * m + 114) // 31
+    day = ((h + rem_l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _first_monday(year: int, month: int) -> date:
+    return _nth_weekday(year, month, 0, 1)
+
+
+def _last_monday(year: int, month: int) -> date:
+    return _last_weekday(year, month, 0)
+
+
+def _uk_early_may_holiday(year: int) -> date:
+    """UK Early May Bank Holiday (VE Day anniversary Fri May 8 in 1995 & 2020)."""
+    if year in (1995, 2020):
+        return date(year, 5, 8)
+    return _first_monday(year, 5)
+
+
+def _uk_boxing_day_us_open(year: int) -> list[date]:
+    """US-open UK Christmas/Boxing Day (including UK substitute days)."""
+    d26 = date(year, 12, 26)
+    wd26 = d26.weekday()
+    if wd26 in (1, 2, 3, 4):
+        return [d26]
+    if wd26 == 0:
+        return [date(year, 12, 27)]
+    if wd26 == 5:
+        return [date(year, 12, 28)]
+    return [date(year, 12, 27), date(year, 12, 28)]
+
+
 def us_only_holidays(year: int) -> list[date]:
     """US market holidays where non-US exchanges are typically open."""
     hols: list[date] = []
@@ -592,9 +662,9 @@ def _check_us_foreign_calendar(dates: np.ndarray, volume: np.ndarray) -> list[st
     Two complementary checks conditioned on active local trading:
       1. Positive US-holiday trading: volume > 0 on US-only holidays (MLK Day,
          Presidents' Day, Memorial Day, July 4, Labor Day, Thanksgiving).
-      2. Conditioned Dec-26 / May-1 misses: misses during interior active
-         stretches measured against the symbol's matched local non-holiday
-         weekday miss rate (sparing illiquid/dormant US tickers).
+      2. Conditioned foreign-holiday misses vs matched non-holiday baseline
+         (Dec-26/UK substitute Boxing Day, May-1 Labour Day, Easter Monday,
+         UK Early May + VE Day, UK Summer Bank Holiday).
     """
     if len(dates) < 20:
         return []
@@ -638,57 +708,123 @@ def _check_us_foreign_calendar(dates: np.ndarray, volume: np.ndarray) -> list[st
     ):
         hits.append(f"active volume on {len(us_active)}/{len(us_elig)} US market holidays")
 
-    # 2. Conditioned Dec-26 / May-1 holiday misses vs matched non-holiday baseline.
-    if hi.year - lo.year >= FOREIGN_CAL_MIN_HOLIDAYS - 1:
-        excluded_baseline: set[date] = set()
-        for y in range(lo.year - 1, hi.year + 2):
-            excluded_baseline.update(_us_non_trading_holidays(y))
-            excluded_baseline.add(date(y, 12, 26))
-            excluded_baseline.add(date(y, 5, 1))
+    # 2. Conditioned foreign-holiday misses vs matched non-holiday baseline.
+    dec26: list[date] = []
+    may1: list[date] = []
+    easter_mon: list[date] = []
+    uk_all: list[date] = []
+    us_non_trading: set[date] = set()
 
-        def _eval_foreign_holiday_misses(cand_dates: list[date], label: str) -> None:
-            elig = [d for d in cand_dates if (d in active_dates) or _has_local_activity(d)]
-            if len(elig) < FOREIGN_CAL_MIN_HOLIDAYS:
-                return
-            miss = sum(1 for d in elig if d not in active_dates)
-            miss_frac = miss / len(elig)
-            if miss_frac < FOREIGN_CAL_MIN_MISS_FRAC:
-                return
-            ref_days = [
-                d + timedelta(days=k)
-                for d in elig
-                for k in range(-FOREIGN_CAL_BASELINE_WINDOW_DAYS, FOREIGN_CAL_BASELINE_WINDOW_DAYS + 1)
-                if k != 0
-                and lo <= (d + timedelta(days=k)) <= hi
-                and (d + timedelta(days=k)).weekday() < 5
-                and (d + timedelta(days=k)) not in excluded_baseline
-            ]
-            ref_miss_frac = (
-                sum(1 for r in ref_days if r not in active_dates) / len(ref_days)
-                if ref_days
-                else 0.0
+    for y in range(lo.year - 1, hi.year + 2):
+        us_non_trading.update(_us_non_trading_holidays(y))
+        d_d26 = date(y, 12, 26)
+        d_m1 = date(y, 5, 1)
+        d_em = _easter_sunday(y) + timedelta(days=1)
+        d_uk_may = _uk_early_may_holiday(y)
+        d_uk_aug = _last_monday(y, 8)
+        box_days = _uk_boxing_day_us_open(y)
+
+        if lo.year <= y <= hi.year:
+            if lo <= d_d26 <= hi and d_d26.weekday() in (1, 2, 3, 4):
+                dec26.append(d_d26)
+            if lo <= d_m1 <= hi and d_m1.weekday() < 5:
+                may1.append(d_m1)
+            if lo <= d_em <= hi:
+                easter_mon.append(d_em)
+                uk_all.append(d_em)
+            if lo <= d_uk_may <= hi:
+                uk_all.append(d_uk_may)
+            if lo <= d_uk_aug <= hi:
+                uk_all.append(d_uk_aug)
+            for bd in box_days:
+                if lo <= bd <= hi:
+                    uk_all.append(bd)
+
+    eu_all = sorted(set(may1) | set(easter_mon))
+    uk_unique = sorted(set(uk_all))
+
+    def _eval_foreign_holiday_misses(
+        cand_dates: list[date],
+        label: str,
+        *,
+        min_holidays: int = FOREIGN_CAL_MIN_HOLIDAYS,
+        extra_exclude: set[date] | None = None,
+    ) -> None:
+        elig = [d for d in cand_dates if (d in active_dates) or _has_local_activity(d)]
+        if len(elig) < min_holidays:
+            return
+        miss = sum(1 for d in elig if d not in active_dates)
+        miss_frac = miss / len(elig)
+        if miss_frac < FOREIGN_CAL_MIN_MISS_FRAC:
+            return
+        excl = us_non_trading | set(cand_dates) | (extra_exclude or set())
+        ref_days = [
+            d + timedelta(days=k)
+            for d in elig
+            for k in range(-FOREIGN_CAL_BASELINE_WINDOW_DAYS, FOREIGN_CAL_BASELINE_WINDOW_DAYS + 1)
+            if k != 0
+            and lo <= (d + timedelta(days=k)) <= hi
+            and (d + timedelta(days=k)).weekday() < 5
+            and (d + timedelta(days=k)) not in excl
+        ]
+        ref_miss_frac = (
+            sum(1 for r in ref_days if r not in active_dates) / len(ref_days)
+            if ref_days
+            else 0.0
+        )
+        excess_miss = miss_frac - ref_miss_frac
+        if excess_miss >= FOREIGN_CAL_MIN_EXCESS_MISS:
+            hits.append(
+                f"missing/zero-vol on {miss}/{len(elig)} US {label} sessions "
+                f"(baseline miss {ref_miss_frac:.0%}, excess {excess_miss:.0%})"
             )
-            excess_miss = miss_frac - ref_miss_frac
-            if excess_miss >= FOREIGN_CAL_MIN_EXCESS_MISS:
-                hits.append(
-                    f"missing/zero-vol on {miss}/{len(elig)} US {label} sessions "
-                    f"(baseline miss {ref_miss_frac:.0%}, excess {excess_miss:.0%})"
-                )
 
-        dec26 = [
-            date(y, 12, 26)
-            for y in range(lo.year, hi.year + 1)
-            if lo <= date(y, 12, 26) <= hi and date(y, 12, 26).weekday() in (1, 2, 3, 4)
-        ]
-        may1 = [
-            date(y, 5, 1)
-            for y in range(lo.year, hi.year + 1)
-            if lo <= date(y, 5, 1) <= hi and date(y, 5, 1).weekday() < 5
-        ]
-        _eval_foreign_holiday_misses(dec26, "Dec-26")
-        _eval_foreign_holiday_misses(may1, "May-1")
-
+    std_hols_excl = {
+        d
+        for y in range(lo.year - 1, hi.year + 2)
+        for d in (date(y, 12, 26), date(y, 5, 1))
+    }
+    if hi.year - lo.year >= FOREIGN_CAL_MIN_HOLIDAYS - 1:
+        _eval_foreign_holiday_misses(dec26, "Dec-26", extra_exclude=std_hols_excl)
+        _eval_foreign_holiday_misses(may1, "May-1", extra_exclude=std_hols_excl)
+    if not hits:
+        _eval_foreign_holiday_misses(
+            uk_unique, "US-open UK bank-holiday", min_holidays=FOREIGN_CAL_UK_MIN_HOLIDAYS
+        )
+    if not hits:
+        _eval_foreign_holiday_misses(
+            eu_all, "US-open EU holiday", min_holidays=FOREIGN_CAL_MIN_HOLIDAYS
+        )
     return hits
+
+
+def split_on_internal_gaps(
+    df: pd.DataFrame,
+    max_gap_days: int = MAX_INTERNAL_GAP_CALENDAR_DAYS,
+) -> list[pd.DataFrame]:
+    """Split a ticker's bar table into contiguous non-dormant segments at
+    calendar gaps strictly exceeding ``max_gap_days``."""
+    if df.empty:
+        return []
+    dates = _as_date_array(df["date"])
+    order = np.argsort(dates, kind="mergesort")
+    df_sorted = df.iloc[order].reset_index(drop=True)
+    dates_sorted = dates[order]
+    if len(dates_sorted) < 2:
+        return [df_sorted]
+    ords = np.fromiter(
+        (d.toordinal() for d in dates_sorted), dtype=np.int64, count=len(dates_sorted)
+    )
+    gaps = np.diff(ords)
+    split_pts = np.flatnonzero(gaps > int(max_gap_days)) + 1
+    if split_pts.size == 0:
+        return [df_sorted]
+    bounds = [0, *[int(p) for p in split_pts], len(df_sorted)]
+    return [
+        df_sorted.iloc[bounds[i]: bounds[i + 1]].reset_index(drop=True)
+        for i in range(len(bounds) - 1)
+        if bounds[i + 1] > bounds[i]
+    ]
 
 
 def _has_sentinel(values: np.ndarray) -> bool:
@@ -705,16 +841,25 @@ def evaluate_symbol_dollar_volume(
     splits: list[dict[str, Any]] | None = None,
     check_us_calendar: bool = True,
     vintage_end: date | str | None = None,
+    price_scale: float = 1.0,
+    fx_to_usd: float | None = 1.0,
+    adv_window_bars: int | None = None,
+    check_internal_gap: bool = True,
 ) -> dict[str, Any]:
-    """Compute split-adjusted dollar volume and data-quality diagnostics for one symbol.
+    """Compute split-adjusted dollar volume (in USD) and data-quality diagnostics for one symbol.
 
     ``asof_df`` contains only bars with ``date <= asof`` (all PIT aggregates and
     per-bar anomaly checks run strictly on ``asof_df``). ``full_df`` (optional)
     is the full loaded vintage series for the symbol and is used ONLY to decode
     the vendor's retroactive volume-adjustment encoding (vintage end date for
     filtering unexecuted future splits, split-vs-volume/price continuity, and
-    missing-splits detection).
+    missing-splits detection). When ``adv_window_bars`` is positive,
+    ``avg_dollar_volume`` / ``median_dollar_volume`` summarize the calendar-bounded
+    trailing window anchored at the symbol's ``last_date <= asof`` (never looking
+    ahead past delist/asof) while all quality screens inspect the full history.
     """
+    if adv_window_bars is not None and int(adv_window_bars) <= 0:
+        raise ValueError("adv_window_bars must be positive when specified")
     if asof_df.empty:
         return {
             "avg_dollar_volume": float("nan"),
@@ -761,7 +906,14 @@ def evaluate_symbol_dollar_volume(
     )
     factors = cumulative_split_factors(dates, events)
     split_adj_close = close / factors
-    dollar_vol = split_adj_close * volume
+    scale = float(price_scale)
+    fx_valid = (
+        fx_to_usd is not None
+        and math.isfinite(float(fx_to_usd))
+        and float(fx_to_usd) > 0.0
+    )
+    usd_scale = scale * float(fx_to_usd) if fx_valid else float("nan")
+    dollar_vol = split_adj_close * usd_scale * volume
 
     reason_codes: list[str] = []
     details: list[str] = []
@@ -770,6 +922,9 @@ def evaluate_symbol_dollar_volume(
         if code not in reason_codes:
             reason_codes.append(code)
         details.append(f"{code}: {detail}")
+
+    if not fx_valid:
+        _flag("missing_fx_rate", f"missing or invalid USD FX rate ({fx_to_usd!r})")
 
     # 1. Per-bar EODHD sentinel check (999999.9999) — catches even a single bar.
     sent_close = _has_sentinel(close)
@@ -823,7 +978,21 @@ def evaluate_symbol_dollar_volume(
                     f"run ingest_eodhd --splits-only",
                 )
 
-    # 5. Foreign-calendar / multi-year-gap check (catches LSE/MOEX/Euronext/B3
+    # 5. Internal dormancy / ticker-reuse gap screen (> 90 calendar days).
+    if check_internal_gap and len(dates) >= 2:
+        ords = np.fromiter((d.toordinal() for d in dates), dtype=np.int64, count=len(dates))
+        gaps = np.diff(ords)
+        max_gap = int(np.max(gaps))
+        if max_gap > MAX_INTERNAL_GAP_CALENDAR_DAYS:
+            gap_i = int(np.argmax(gaps))
+            _flag(
+                "internal_trading_gap",
+                f"internal trading gap of {max_gap} calendar days between "
+                f"{dates[gap_i].isoformat()} and {dates[gap_i + 1].isoformat()} "
+                f"(> {MAX_INTERNAL_GAP_CALENDAR_DAYS}d)",
+            )
+
+    # 6. Foreign-calendar / multi-year-gap check (catches LSE/MOEX/Euronext/B3
     #    series leaked into EODHD's US symbol list, plus multi-year ticker reuse).
     if check_us_calendar:
         cal_hits = _check_us_foreign_calendar(dates, volume)
@@ -839,7 +1008,7 @@ def evaluate_symbol_dollar_volume(
         ok_adj = adj_close[ok_bars]
         ok_dv = dollar_vol[ok_bars]
 
-        # 6. Consistency between /api/splits/ and adjusted_close (dividend factor D(t)).
+        # 7. Consistency between /api/splits/ and adjusted_close (dividend factor D(t)).
         if splits is not None and not (sent_close or sent_adj):
             div_factor = ok_adj / ok_split
             max_div = float(np.max(div_factor))
@@ -854,7 +1023,7 @@ def evaluate_symbol_dollar_volume(
                     f"(max={max_div:.3g}, max_daily_step={max_div_step:.3g}x)",
                 )
 
-        # 7. Unsplit single-day price scale break (catches PROSY $900k -> $7 cliff,
+        # 8. Unsplit single-day price scale break (catches PROSY $900k -> $7 cliff,
         #    currency-unit flips, and unrecorded splits without touching BRK-A).
         if ok_split.size >= 2:
             p_steps = ok_split[1:] / ok_split[:-1]
@@ -866,34 +1035,92 @@ def evaluate_symbol_dollar_volume(
                     f"(> {MAX_SINGLE_DAY_PRICE_MULT:g}x)",
                 )
 
-        # 8. Era-aware single-bar dollar volume cap ($25B pre-2010, $45B 2010-2017, $250B 2018+).
-        caps = _era_dollar_volume_caps(ok_dates)
-        over = ok_dv > caps
-        if bool(np.any(over)):
-            worst_i = int(np.argmax(ok_dv / caps))
-            _flag(
-                "implausible_bar_dollar_volume",
-                f"single-bar dollar volume ${float(ok_dv[worst_i]):,.0f} on "
-                f"{ok_dates[worst_i].isoformat()} exceeds era cap ${float(caps[worst_i]):,.0f}",
-            )
+        # 9. Era-aware single-bar dollar volume cap ($25B pre-2010, $45B 2010-2017, $250B 2018+).
+        if fx_valid:
+            caps = _era_dollar_volume_caps(ok_dates)
+            over = ok_dv > caps
+            if bool(np.any(over)):
+                worst_i = int(np.argmax(ok_dv / caps))
+                _flag(
+                    "implausible_bar_dollar_volume",
+                    f"single-bar dollar volume ${float(ok_dv[worst_i]):,.0f} on "
+                    f"{ok_dates[worst_i].isoformat()} exceeds era cap ${float(caps[worst_i]):,.0f}",
+                )
 
-        # 9. Sub-dime raw close screen (evaluated on RAW close, never adjusted_close,
-        #    so forward-split winners like NVDA/AAPL are never falsely dropped).
-        med_close = float(np.median(ok_close))
-        if med_close < MIN_MEDIAN_RAW_CLOSE_USD:
-            _flag(
-                "sub_dime_raw_price",
-                f"median raw close ${med_close:.4f} < ${MIN_MEDIAN_RAW_CLOSE_USD:g}",
-            )
+            # 10. Isolated single-bar volume/DV print-glitch screen (causal 60-bar
+            #     rolling median with positive-bar / $1 floor when trailing median is zero;
+            #     skips initial 20 IPO bars).
+            if ok_dv.size >= SINGLE_BAR_SPIKE_MIN_PERIODS + SINGLE_BAR_SPIKE_IPO_GRACE_BARS:
+                dv_s = pd.Series(ok_dv)
+                roll_med = (
+                    dv_s.shift(1)
+                    .rolling(
+                        SINGLE_BAR_SPIKE_ROLLING_WINDOW,
+                        min_periods=SINGLE_BAR_SPIKE_MIN_PERIODS,
+                    )
+                    .median()
+                    .to_numpy(dtype=np.float64)
+                )
+                roll_med_pos = (
+                    pd.Series(np.where(ok_dv > 0.0, ok_dv, np.nan))
+                    .shift(1)
+                    .rolling(SINGLE_BAR_SPIKE_ROLLING_WINDOW, min_periods=1)
+                    .median()
+                    .to_numpy(dtype=np.float64)
+                )
+                baseline = np.where(
+                    np.isfinite(roll_med) & (roll_med > 0.0),
+                    roll_med,
+                    np.where(
+                        np.isfinite(roll_med_pos) & (roll_med_pos > 0.0),
+                        roll_med_pos,
+                        1.0,
+                    ),
+                )
+                spike_mask = (
+                    (np.arange(ok_dv.size) >= SINGLE_BAR_SPIKE_IPO_GRACE_BARS)
+                    & np.isfinite(roll_med)
+                    & (ok_dv > SINGLE_BAR_SPIKE_MIN_DV_USD)
+                    & (ok_dv > SINGLE_BAR_SPIKE_MULT * baseline)
+                )
+                if bool(np.any(spike_mask)):
+                    ratios = np.where(spike_mask, ok_dv / np.maximum(baseline, 1.0), 0.0)
+                    si = int(np.argmax(ratios))
+                    _flag(
+                        "single_bar_volume_spike",
+                        f"single-bar dollar volume ${float(ok_dv[si]):,.0f} on "
+                        f"{ok_dates[si].isoformat()} is {float(ratios[si]):.1f}x trailing "
+                        f"60-bar baseline (${float(baseline[si]):,.0f})",
+                    )
 
-    finite_dv = dollar_vol[np.isfinite(dollar_vol)]
+            # 11. Sub-dime raw close screen (evaluated in USD on RAW close * usd_scale,
+            #     never adjusted_close, so forward-split winners like NVDA/AAPL are preserved).
+            med_close = float(np.median(ok_close * usd_scale))
+            if med_close < MIN_MEDIAN_RAW_CLOSE_USD:
+                _flag(
+                    "sub_dime_raw_price",
+                    f"median raw close ${med_close:.4f} < ${MIN_MEDIAN_RAW_CLOSE_USD:g}",
+                )
+
+    finite_mask = np.isfinite(dollar_vol)
+    finite_dv = dollar_vol[finite_mask]
+    if adv_window_bars is not None and dates.size > 0 and finite_dv.size > 0:
+        win_n = int(adv_window_bars)
+        cal_days = math.ceil(win_n * 365.25 / 252.0)
+        cutoff = dates[-1] - timedelta(days=cal_days)
+        in_win = finite_mask & (dates >= cutoff)
+        adv_slice = dollar_vol[in_win][-win_n:]
+        if adv_slice.size == 0:
+            adv_slice = finite_dv[-1:]
+    else:
+        adv_slice = finite_dv
     finite_close = close[np.isfinite(close)]
     finite_split = split_adj_close[np.isfinite(split_adj_close)]
     finite_adj = adj_close[np.isfinite(adj_close)]
 
     return {
-        "avg_dollar_volume": float(np.mean(finite_dv)) if finite_dv.size else float("nan"),
-        "median_dollar_volume": float(np.median(finite_dv)) if finite_dv.size else float("nan"),
+        "avg_dollar_volume": float(np.mean(adv_slice)) if adv_slice.size else float("nan"),
+        "median_dollar_volume": float(np.median(adv_slice)) if adv_slice.size else float("nan"),
         "max_bar_dollar_volume": float(np.max(finite_dv)) if finite_dv.size else float("nan"),
         "bars": int(len(dates)),
         "first_date": dates[0],

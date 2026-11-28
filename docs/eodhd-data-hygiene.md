@@ -69,10 +69,35 @@ were implemented with general, zero-hardcoding rules:
 
 ---
 
-## 5. Follow-Up Hardening Tracked for PR #2
+## 5. Production Hardening Pass (PR #2 — Implemented)
 
-1. Exclude noisy US OTC tiers (`PINK`, `OTCGREY`, `OTCCE`, `OTCBB`) while retaining `OTCMKTS`/`OTCQX`/`OTCQB`.
-2. Add internal dormancy / ticker-reuse gap screen (`> 90` calendar days between consecutive bars).
-3. Detect copied pre-spinoff history clusters (`IAC`/`PPLI`/`MTCH`) and block intra-cluster pair formation.
-4. Expand US foreign-calendar holidays (Easter Monday, UK Bank Holidays) + single-bar volume print-glitch guard.
-5. Add multi-exchange currency/sub-unit normalization registry, `--adv-window-bars` trailing PIT ADV option, independent cross-source audit script, Bulk API `--bulk-update`, and automated post-ingest validation gate.
+All P0–P2 hardening items and remediation blockers have been implemented:
+
+1. **Active-only noisy US OTC tier filter (`data/security_type.py`, `data/universe.py` — Decision `A3`):**
+   Excludes `PINK`, `OTCGREY`, `OTCCE`, `OTCBB` on **active** symbols by default
+   while retaining `delisted=1` issues passing ADV/hygiene screens (preserving
+   bankrupt NYSE/NASDAQ majors) and `OTCMKTS`/`OTCQX`/`OTCQB`; `--include-otc`
+   opt-in admits active noisy OTC names.
+2. **Internal dormancy / ticker-reuse gap segmentation (`data/dollar_volume.py`, `data/universe.py`, `sift/web/mining.py`, `sift/engine/first_run.py`):**
+   Splits stitched ticker histories at internal gaps `> 90` calendar days into
+   independent virtual segments (`SYM__seg1` pre-gap + `SYM` trailing, only
+   when `>= 2` segments exist on or before `asof`) with per-segment `(first_date, last_date)` bounds honored downstream.
+3. **Duplicate / copied pre-spinoff history guard (`data/universe.py`, `sift/web/mining.py`, `sift/engine/first_run.py`):**
+   Scans the full `ranked` universe per exchange strictly inside the discovery
+   window (excluding the 252-bar holdout) with `bin ± 1` inverted-index probing
+   and noise-tolerant `prefix_dup` matching, deduplicates clones out of `panel_corr`
+   before DSR `N_eff`, and blocks intra-cluster pairing in `PairCatalog.resolve_slots()`
+   (across `direct`, `anchored`, and `uniform_random` for both `pairs` and
+   `lead_lag`) and fail-closed `asof`-keyed `first_run.py`.
+4. **Expanded US non-US holiday calendar & single-bar print-glitch guard (`data/dollar_volume.py`):**
+   Conditioned calendar check includes UK substitute Boxing Days (Dec 27/28) and
+   1995/2020 VE Day May 8 anniversary alongside Easter Monday and Early-May/Summer
+   Bank Holidays; causal `single_bar_volume_spike` (`> 500x` trailing 60-bar
+   baseline AND `> $1B` USD with `>= 20`-bar IPO grace and zero-median fallback).
+5. **Global multi-exchange currency, FX, Bulk API & audit gates (`data/warehouse.py`, `data/ingest_eodhd.py`, `scripts/` — Decision `A4`):**
+   Per-symbol `price_subunit_scale` derived from `symbol_metadata[sym]["Currency"]`
+   (`GBX`/`GBp`/`ZAC`/`ZAc`/`ILA`/`ILa` → `0.01`, major currencies → `1.0`) +
+   USD FX conversion before all `*_USD` screens and rankings, `--exchange`
+   filtering, calendar-bounded `--adv-window-bars`, fail-closed `--bulk-update`
+   (`type=splits` + `type=dividends` full refetch on corporate actions), and
+   hardened `scripts/audit_warehouse_crosscheck.py` / `scripts/validate_warehouse.py`.
