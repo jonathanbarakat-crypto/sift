@@ -47,27 +47,39 @@ if __package__ in (None, ""):
         DOLLAR_VOLUME_BASIS,
         EODHD_SENTINEL_PRICE,
         MAX_SINGLE_BAR_DOLLAR_VOLUME_USD,
+        MAX_SINGLE_BAR_DV_2010_2017_USD,
+        MAX_SINGLE_BAR_DV_PRE_2010_USD,
         MAX_SINGLE_DAY_PRICE_MULT,
+        MAX_SPLIT_EXDATE_PRICE_MULT,
         MIN_MEDIAN_RAW_CLOSE_USD,
+        _to_date,
         evaluate_symbol_dollar_volume,
     )
-    from data.security_type import is_common_stock_symbol  # type: ignore
+    from data.security_type import (  # type: ignore
+        is_common_stock_metadata,
+        strip_exchange_suffix,
+    )
 else:
     from . import warehouse as wh
     from .dollar_volume import (
         DOLLAR_VOLUME_BASIS,
         EODHD_SENTINEL_PRICE,
         MAX_SINGLE_BAR_DOLLAR_VOLUME_USD,
+        MAX_SINGLE_BAR_DV_2010_2017_USD,
+        MAX_SINGLE_BAR_DV_PRE_2010_USD,
         MAX_SINGLE_DAY_PRICE_MULT,
+        MAX_SPLIT_EXDATE_PRICE_MULT,
         MIN_MEDIAN_RAW_CLOSE_USD,
+        _to_date,
         evaluate_symbol_dollar_volume,
     )
-    from .security_type import is_common_stock_symbol
+    from .security_type import is_common_stock_metadata, strip_exchange_suffix
 
 DEFAULT_WAREHOUSE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                  "data", "warehouse")
 
 RESEARCH_VENDORS = {"yfinance", "yf", "yahoo"}
+_VOLATILE_VINTAGE_KEYS = {"vintage", "algorithm", "excluded"}
 
 # Pre-registered universe QUALITY FLOORS (hermes-tasks #182): 1-bar names and
 # micro-caps must not be rankable into the top-N universe. Defaults assume a
@@ -127,8 +139,8 @@ def load_all_bars(root: str) -> pd.DataFrame:
 def load_all_splits(root: str) -> dict[str, list]:
     """Load cached ``/api/splits/`` files from ``<root>/splits/<EX>/<SYM>.json``.
 
-    Returns a dict keyed by ``"<SYM>.<EX>"`` (e.g. ``"AAPL.US"``). Missing
-    directory returns ``{}``.
+    Returns a dict keyed by ``"<SYM>.<EX>"`` (e.g. ``"AAPL.US"`` or
+    ``"BRK.B.US"``) and bare ``"<SYM>"``. Missing directory returns ``{}``.
     """
     splits_root = os.path.join(root, "splits")
     out: dict[str, list] = {}
@@ -143,9 +155,95 @@ def load_all_splits(root: str) -> dict[str, list]:
             data = wh.read_json(os.path.join(dirpath, name))
             if not isinstance(data, list):
                 continue
-            key = stem if "." in stem else f"{stem}.{ex}"
+            key = stem if stem.upper().endswith(f".{ex}") else f"{stem}.{ex}"
             out[key] = data
+            out.setdefault(stem, data)
     return out
+
+
+def _meta_priority(rec: dict, *, is_active: bool) -> tuple[int, int, int]:
+    st = str(rec.get("Type") or "").strip()
+    ex_val = str(rec.get("Exchange") or "").strip().upper()
+    return (
+        1 if st in ("Common Stock", "Stock") else 0,
+        1 if is_active else 0,
+        1 if ex_val not in ("", "US") else 0,
+    )
+
+
+def load_symbol_metadata(root: str) -> dict[str, dict]:
+    """Load cached EODHD symbol-list metadata from ``<root>/meta/symbol-list/``.
+
+    Reads ``*-delisted.json`` first, then ``*-active.json``; on duplicate
+    ``Code`` collisions prefers ``Common Stock`` / ``Stock`` records first,
+    then active over delisted, then named exchange over ``"US"``. Returns a
+    dict keyed by both ``"<CODE>.<EX>"`` and bare ``"<CODE>"``.
+    """
+    sl_root = os.path.join(root, "meta", "symbol-list")
+    out: dict[str, dict] = {}
+    prio: dict[str, tuple[int, int, int]] = {}
+    if not os.path.isdir(sl_root):
+        return out
+    files = sorted(f for f in os.listdir(sl_root) if f.endswith(".json"))
+    ordered = [f for f in files if "-delisted.json" in f] + [
+        f for f in files if "-delisted.json" not in f
+    ]
+    for name in ordered:
+        data = wh.read_json(os.path.join(sl_root, name))
+        if not isinstance(data, list):
+            continue
+        is_active = "-delisted.json" not in name
+        ex = name.split("-")[0].upper()
+        for rec in data:
+            if not isinstance(rec, dict):
+                continue
+            code = rec.get("Code")
+            if not code:
+                continue
+            code_str = str(code).strip()
+            if not code_str:
+                continue
+            p = _meta_priority(rec, is_active=is_active)
+            for key in (f"{code_str}.{ex}", code_str):
+                if key not in prio or p >= prio[key]:
+                    out[key] = rec
+                    prio[key] = p
+    return out
+
+
+def _lookup_symbol_meta(
+    symbol: str,
+    symbol_metadata: dict[str, dict] | None,
+    exchange: str | None = None,
+) -> dict | None:
+    if not symbol_metadata:
+        return None
+    if symbol in symbol_metadata:
+        return symbol_metadata[symbol]
+    bare = strip_exchange_suffix(str(symbol), exchange=exchange)
+    if exchange:
+        key = f"{bare}.{str(exchange).strip().upper()}"
+        if key in symbol_metadata:
+            return symbol_metadata[key]
+    return symbol_metadata.get(bare)
+
+
+def _symbol_is_common(
+    symbol: str,
+    symbol_metadata: dict[str, dict] | None = None,
+    *,
+    exchange: str | None = None,
+) -> bool:
+    bare = strip_exchange_suffix(str(symbol), exchange=exchange)
+    meta = _lookup_symbol_meta(str(symbol), symbol_metadata, exchange=exchange)
+    if meta is None:
+        return is_common_stock_metadata(bare)
+    return is_common_stock_metadata(
+        bare,
+        name=meta.get("Name"),
+        exchange=meta.get("Exchange"),
+        sec_type=meta.get("Type"),
+    )
 
 
 def _empty_tables(n_non_common: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -158,147 +256,21 @@ def _empty_tables(n_non_common: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
     return ranked, quarantine
 
 
-def build_ranked_table(
-    bars: pd.DataFrame,
-    asof: str,
-    research_grade: bool = False,
-    min_bars: int = 0,
-    min_avg_dollar_volume: float = 0.0,
-    splits_by_symbol: dict[str, list] | None = None,
+def _finalize_tables(
+    ranked_rows: list[dict],
+    quarantine_rows: list[dict],
+    *,
+    n_non_common: int,
+    n_splits_verified: int,
+    n_splits_missing: int,
+    reason_counts: dict[str, int],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Point-in-time ranking as of ``asof`` (YYYY-MM-DD).
-
-    Returns ``(ranked, quarantine)``:
-      * ``ranked`` — clean, rankable common-stock symbols sorted by average
-        split-consistent dollar volume (``split_adjusted_close * volume``),
-        recomputed from the primitives ``close``, ``volume``, and ``splits``
-        (never trusting a stale stored ``dollar_volume`` column).
-      * ``quarantine`` — common-stock symbols excluded by the per-bar quality
-        and split-volume-consistency screens, with ``passes_quality_floors``,
-        machine-readable ``reason_codes``, and human-readable ``reason``.
-
-    Uses only bars with ``date <= asof`` for all PIT aggregates and per-bar
-    checks. Symbols whose last bar is before ``asof`` stay in the ranking (no
-    survivorship bias) and are flagged.
-
-    Quality floors (hermes-tasks #182): non-common-stock symbols (warrants,
-    units, rights, preferred — classified by data/security_type.py) are
-    ALWAYS excluded; rows with ``bars < min_bars`` or
-    ``avg_dollar_volume < min_avg_dollar_volume`` are excluded when the
-    caller passes floors > 0.
-    """
-    if bars.empty:
-        return _empty_tables()
-
-    asof_date = date.fromisoformat(asof)
-    df_all = bars.copy()
-    df_all["date"] = pd.to_datetime(df_all["date"]).dt.date
-
-    # Restrict to bars <= asof for PIT membership; filter non-common stocks
-    # before running vendor-artifact screens so warrants/units aren't counted
-    # as quarantined common stocks.
-    df_asof = df_all[df_all["date"] <= asof_date]
-    if df_asof.empty:
-        return _empty_tables()
-
-    unique_syms = df_asof["symbol"].drop_duplicates()
-    common_syms = {
-        sym for sym in unique_syms
-        if is_common_stock_symbol(str(sym).split(".")[0])
-    }
-    n_non_common = int(len(unique_syms) - len(common_syms))
-    if not common_syms:
-        return _empty_tables(n_non_common=n_non_common)
-
-    df_asof_common = df_asof[df_asof["symbol"].isin(common_syms)]
-    df_all_common = df_all[df_all["symbol"].isin(common_syms)]
-    full_groups = {
-        key: grp for key, grp in df_all_common.groupby(["symbol", "exchange"], sort=False)
-    }
-
-    ranked_rows: list[dict] = []
-    quarantine_rows: list[dict] = []
-    n_splits_verified = 0
-    n_splits_missing = 0
-    reason_counts: dict[str, int] = {}
-
-    for (sym, ex), g_asof in df_asof_common.groupby(["symbol", "exchange"], sort=True):
-        sym_splits: list | None = None
-        if splits_by_symbol is not None:
-            if sym in splits_by_symbol:
-                sym_splits = splits_by_symbol[sym]
-            else:
-                bare = str(sym).split(".")[0]
-                if bare in splits_by_symbol:
-                    sym_splits = splits_by_symbol[bare]
-
-        ev = evaluate_symbol_dollar_volume(
-            g_asof,
-            full_df=full_groups.get((sym, ex)),
-            splits=sym_splits,
-        )
-        if ev["splits_verified"]:
-            n_splits_verified += 1
-        else:
-            n_splits_missing += 1
-
-        adv = ev["avg_dollar_volume"]
-        n_bars = ev["bars"]
-        passes_floors = (
-            (min_bars <= 0 or n_bars >= min_bars)
-            and (
-                min_avg_dollar_volume <= 0.0
-                or (math.isfinite(adv) and adv >= min_avg_dollar_volume)
-            )
-        )
-
-        if ev["reason_codes"]:
-            for code in ev["reason_codes"]:
-                reason_counts[code] = reason_counts.get(code, 0) + 1
-            quarantine_rows.append({
-                "symbol": sym,
-                "exchange": ex,
-                "bars": n_bars,
-                "avg_dollar_volume": adv,
-                "median_dollar_volume": ev["median_dollar_volume"],
-                "max_bar_dollar_volume": ev["max_bar_dollar_volume"],
-                "mean_close": ev["mean_close"],
-                "median_close": ev["median_close"],
-                "mean_split_adjusted_close": ev["mean_split_adjusted_close"],
-                "mean_adjusted_close": ev["mean_adjusted_close"],
-                "last_date": ev["last_date"],
-                "passes_quality_floors": bool(passes_floors),
-                "reason_codes": ",".join(ev["reason_codes"]),
-                "reason": ev["reason"],
-            })
-            continue
-
-        if not passes_floors:
-            continue
-
-        ended = ev["last_date"] < asof_date
-        ranked_rows.append({
-            "symbol": sym,
-            "exchange": ex,
-            "avg_dollar_volume": adv,
-            "bars": n_bars,
-            "first_date": ev["first_date"],
-            "last_date": ev["last_date"],
-            "asof": asof,
-            "ended_before_asof": ended,
-            # Within a free-tier 1y window we cannot distinguish "delisted"
-            # from "series simply ends"; on paid vintages delisted=1 symbols
-            # end before asof and stay ranked with their actual history.
-            "delisted": ended,
-            # v3 §4.5/§12.8: research-grade vintages have no delisted list, so
-            # delist_idx is unavailable for S5 delist-mask logic.
-            "delist_idx_available": not research_grade,
-        })
-
     if ranked_rows:
         out = pd.DataFrame(ranked_rows)
         out = out.sort_values(
-            ["avg_dollar_volume", "symbol"], ascending=[False, True]
+            ["avg_dollar_volume", "symbol", "exchange"],
+            ascending=[False, True, True],
+            kind="mergesort",
         ).reset_index(drop=True)
         out.insert(0, "rank", range(1, len(out) + 1))
         out = out[RANKED_COLUMNS]
@@ -308,9 +280,10 @@ def build_ranked_table(
     if quarantine_rows:
         quarantine = pd.DataFrame(quarantine_rows)
         quarantine = quarantine.sort_values(
-            ["passes_quality_floors", "avg_dollar_volume", "symbol"],
-            ascending=[False, False, True],
+            ["passes_quality_floors", "avg_dollar_volume", "symbol", "exchange"],
+            ascending=[False, False, True, True],
             na_position="last",
+            kind="mergesort",
         ).reset_index(drop=True)
         quarantine = quarantine[QUARANTINE_COLUMNS]
         n_post = int(quarantine["passes_quality_floors"].sum())
@@ -330,11 +303,330 @@ def build_ranked_table(
     return out, quarantine
 
 
+def _evaluate_symbol_group(
+    sym: str,
+    ex: str,
+    g_asof: pd.DataFrame,
+    g_full: pd.DataFrame | None,
+    *,
+    asof: str,
+    asof_date: date,
+    min_bars: int,
+    min_avg_dollar_volume: float,
+    splits_by_symbol: dict[str, list] | None,
+    vintage_end: date | str | None,
+    ranked_rows: list[dict],
+    quarantine_rows: list[dict],
+    reason_counts: dict[str, int],
+) -> bool:
+    """Evaluate one `(sym, ex)` group and append to `ranked_rows` or `quarantine_rows`.
+
+    Returns ``True`` when the symbol had a verified cached splits file.
+    """
+    sym_splits: list | None = None
+    if splits_by_symbol is not None:
+        ex_u = str(ex).strip().upper()
+        bare = strip_exchange_suffix(str(sym), exchange=ex_u)
+        if sym in splits_by_symbol:
+            sym_splits = splits_by_symbol[sym]
+        elif f"{bare}.{ex_u}" in splits_by_symbol:
+            sym_splits = splits_by_symbol[f"{bare}.{ex_u}"]
+        elif bare in splits_by_symbol:
+            sym_splits = splits_by_symbol[bare]
+
+    ev = evaluate_symbol_dollar_volume(
+        g_asof,
+        full_df=g_full,
+        splits=sym_splits,
+        check_us_calendar=(str(ex).upper() == "US"),
+        vintage_end=vintage_end,
+    )
+
+    adv = ev["avg_dollar_volume"]
+    n_bars = ev["bars"]
+    passes_floors = (
+        (min_bars <= 0 or n_bars >= min_bars)
+        and (
+            min_avg_dollar_volume <= 0.0
+            or (math.isfinite(adv) and adv >= min_avg_dollar_volume)
+        )
+    )
+
+    if ev["reason_codes"]:
+        for code in ev["reason_codes"]:
+            reason_counts[code] = reason_counts.get(code, 0) + 1
+        quarantine_rows.append({
+            "symbol": sym,
+            "exchange": ex,
+            "bars": n_bars,
+            "avg_dollar_volume": adv,
+            "median_dollar_volume": ev["median_dollar_volume"],
+            "max_bar_dollar_volume": ev["max_bar_dollar_volume"],
+            "mean_close": ev["mean_close"],
+            "median_close": ev["median_close"],
+            "mean_split_adjusted_close": ev["mean_split_adjusted_close"],
+            "mean_adjusted_close": ev["mean_adjusted_close"],
+            "last_date": ev["last_date"],
+            "passes_quality_floors": bool(passes_floors),
+            "reason_codes": ",".join(ev["reason_codes"]),
+            "reason": ev["reason"],
+        })
+        return bool(ev["splits_verified"])
+
+    if not passes_floors:
+        return bool(ev["splits_verified"])
+
+    ended = ev["last_date"] < asof_date
+    ranked_rows.append({
+        "symbol": sym,
+        "exchange": ex,
+        "avg_dollar_volume": adv,
+        "bars": n_bars,
+        "first_date": ev["first_date"],
+        "last_date": ev["last_date"],
+        "asof": asof,
+        "ended_before_asof": ended,
+        "delisted": ended,
+        "delist_idx_available": True,
+    })
+    return bool(ev["splits_verified"])
+
+
+def _filter_common_rows(
+    df: pd.DataFrame,
+    common_pairs: set[tuple[str, str]],
+    total_pairs: int,
+) -> pd.DataFrame:
+    if len(common_pairs) == total_pairs:
+        return df
+    mask = [
+        (str(s), str(e)) in common_pairs
+        for s, e in zip(df["symbol"], df["exchange"])
+    ]
+    return df[mask]
+
+
+def build_ranked_table(
+    bars: pd.DataFrame,
+    asof: str,
+    min_bars: int = 0,
+    min_avg_dollar_volume: float = 0.0,
+    splits_by_symbol: dict[str, list] | None = None,
+    symbol_metadata: dict[str, dict] | None = None,
+    vintage_end: date | str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Point-in-time ranking as of ``asof`` (YYYY-MM-DD).
+
+    Returns ``(ranked, quarantine)``:
+      * ``ranked`` — clean, rankable common-stock symbols sorted by average
+        split-consistent dollar volume (``split_adjusted_close * volume``),
+        recomputed from the primitives ``close``, ``volume``, and ``splits``
+        (never trusting a stale stored ``dollar_volume`` column).
+      * ``quarantine`` — common-stock symbols excluded by the per-bar quality
+        and split-volume-consistency screens, with ``passes_quality_floors``,
+        machine-readable ``reason_codes``, and human-readable ``reason``.
+
+    Uses only bars with ``date <= asof`` for all PIT aggregates and per-bar
+    checks. Symbols whose last bar is before ``asof`` stay in the ranking (no
+    survivorship bias) and are flagged.
+
+    Quality floors (hermes-tasks #182): non-common-stock symbols (warrants,
+    units, rights, preferred, when-issued, futures — classified by
+    data/security_type.py) are ALWAYS excluded; rows with ``bars < min_bars``
+    or ``avg_dollar_volume < min_avg_dollar_volume`` are excluded when the
+    caller passes floors > 0.
+    """
+    if bars.empty:
+        return _empty_tables()
+
+    asof_date = date.fromisoformat(asof)
+    df_all = bars.copy()
+    df_all["date"] = pd.to_datetime(df_all["date"]).dt.date
+
+    # Restrict to bars <= asof for PIT membership; filter non-common stocks
+    # before running vendor-artifact screens so warrants/units aren't counted
+    # as quarantined common stocks.
+    df_asof = df_all[df_all["date"] <= asof_date]
+    if df_asof.empty:
+        return _empty_tables()
+
+    unique_pairs = df_asof[["symbol", "exchange"]].drop_duplicates()
+    common_pairs = {
+        (str(sym), str(ex))
+        for sym, ex in unique_pairs.itertuples(index=False, name=None)
+        if _symbol_is_common(str(sym), symbol_metadata, exchange=str(ex))
+    }
+    n_non_common = int(len(unique_pairs) - len(common_pairs))
+    if not common_pairs:
+        return _empty_tables(n_non_common=n_non_common)
+
+    df_asof_common = _filter_common_rows(df_asof, common_pairs, len(unique_pairs))
+    df_all_common = _filter_common_rows(df_all, common_pairs, len(unique_pairs))
+    full_groups = {
+        key: grp for key, grp in df_all_common.groupby(["symbol", "exchange"], sort=False)
+    }
+
+    ranked_rows: list[dict] = []
+    quarantine_rows: list[dict] = []
+    n_splits_verified = 0
+    n_splits_missing = 0
+    reason_counts: dict[str, int] = {}
+
+    for (sym, ex), g_asof in df_asof_common.groupby(["symbol", "exchange"], sort=True):
+        verified = _evaluate_symbol_group(
+            sym,
+            ex,
+            g_asof,
+            full_groups.get((sym, ex)),
+            asof=asof,
+            asof_date=asof_date,
+            min_bars=min_bars,
+            min_avg_dollar_volume=min_avg_dollar_volume,
+            splits_by_symbol=splits_by_symbol,
+            vintage_end=vintage_end,
+            ranked_rows=ranked_rows,
+            quarantine_rows=quarantine_rows,
+            reason_counts=reason_counts,
+        )
+        if verified:
+            n_splits_verified += 1
+        else:
+            n_splits_missing += 1
+
+    return _finalize_tables(
+        ranked_rows,
+        quarantine_rows,
+        n_non_common=n_non_common,
+        n_splits_verified=n_splits_verified,
+        n_splits_missing=n_splits_missing,
+        reason_counts=reason_counts,
+    )
+
+
+def build_ranked_table_from_warehouse(
+    root: str,
+    asof: str,
+    *,
+    min_bars: int = 0,
+    min_avg_dollar_volume: float = 0.0,
+    splits_by_symbol: dict[str, list] | None = None,
+    symbol_metadata: dict[str, dict] | None = None,
+    vintage_end: date | str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, int, int]:
+    """Stream EOD parquets one file at a time to build ``(ranked, quarantine)``.
+
+    Produces the exact same tables as :func:`build_ranked_table` while keeping
+    peak memory bounded on full active+delisted warehouses (~90M+ rows).
+    Returns ``(ranked, quarantine, total_bars, total_symbols)``.
+    """
+    eod_root = os.path.join(root, "eod")
+    if not os.path.isdir(eod_root):
+        ranked, quarantine = _empty_tables()
+        return ranked, quarantine, 0, 0
+
+    asof_date = date.fromisoformat(asof)
+    ranked_rows: list[dict] = []
+    quarantine_rows: list[dict] = []
+    n_splits_verified = 0
+    n_splits_missing = 0
+    reason_counts: dict[str, int] = {}
+    seen_all_symbols: set[str] = set()
+    seen_non_common_pairs: set[tuple[str, str]] = set()
+    seen_groups: dict[tuple[str, str], str] = {}
+    total_bars = 0
+
+    for dirpath, dirnames, filenames in os.walk(eod_root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if not name.endswith(".parquet"):
+                continue
+            full_path = os.path.join(dirpath, name)
+            rel_path = os.path.relpath(full_path, root)
+            df = wh.read_parquet(full_path)
+            if df is None or df.empty:
+                continue
+            total_bars += int(len(df))
+            for sym in df["symbol"].dropna().unique():
+                seen_all_symbols.add(str(sym))
+            for sym, ex in df[["symbol", "exchange"]].drop_duplicates().itertuples(index=False, name=None):
+                gk = (str(sym), str(ex))
+                if gk in seen_groups:
+                    raise ValueError(
+                        f"duplicate (symbol, exchange) {gk!r} across parquet files "
+                        f"{seen_groups[gk]!r} and {rel_path!r}"
+                    )
+                seen_groups[gk] = rel_path
+            df["date"] = pd.to_datetime(df["date"]).dt.date
+            df_asof = df[df["date"] <= asof_date]
+            if df_asof.empty:
+                continue
+
+            unique_pairs = df_asof[["symbol", "exchange"]].drop_duplicates()
+            common_pairs: set[tuple[str, str]] = set()
+            for sym, ex in unique_pairs.itertuples(index=False, name=None):
+                s_str, ex_str = str(sym), str(ex)
+                if _symbol_is_common(s_str, symbol_metadata, exchange=ex_str):
+                    common_pairs.add((s_str, ex_str))
+                else:
+                    seen_non_common_pairs.add((s_str, ex_str))
+            if not common_pairs:
+                continue
+
+            df_asof_common = _filter_common_rows(df_asof, common_pairs, len(unique_pairs))
+            df_all_common = _filter_common_rows(df, common_pairs, len(unique_pairs))
+            full_groups = {
+                key: grp for key, grp in df_all_common.groupby(["symbol", "exchange"], sort=False)
+            }
+            for (sym, ex), g_asof in df_asof_common.groupby(["symbol", "exchange"], sort=True):
+                verified = _evaluate_symbol_group(
+                    sym,
+                    ex,
+                    g_asof,
+                    full_groups.get((sym, ex)),
+                    asof=asof,
+                    asof_date=asof_date,
+                    min_bars=min_bars,
+                    min_avg_dollar_volume=min_avg_dollar_volume,
+                    splits_by_symbol=splits_by_symbol,
+                    vintage_end=vintage_end,
+                    ranked_rows=ranked_rows,
+                    quarantine_rows=quarantine_rows,
+                    reason_counts=reason_counts,
+                )
+                if verified:
+                    n_splits_verified += 1
+                else:
+                    n_splits_missing += 1
+
+    ranked, quarantine = _finalize_tables(
+        ranked_rows,
+        quarantine_rows,
+        n_non_common=len(seen_non_common_pairs),
+        n_splits_verified=n_splits_verified,
+        n_splits_missing=n_splits_missing,
+        reason_counts=reason_counts,
+    )
+    return ranked, quarantine, total_bars, len(seen_all_symbols)
+
+
 def build_pit_listing(ranked: pd.DataFrame, n: int) -> pd.DataFrame:
     """Top-N by rank. Delisted/ended names that made the cut stay in the listing."""
     top = ranked.head(n).copy()
     top["in_top_n"] = True
     return top
+
+
+def _vintage_ingest_date(vrec: dict) -> date | None:
+    window = vrec.get("window")
+    if isinstance(window, (list, tuple)) and len(window) >= 2:
+        dt = _to_date(window[1])
+        if dt is not None:
+            return dt
+    for key in ("ingested_utc", "built_utc"):
+        dt = _to_date(vrec.get(key))
+        if dt is not None:
+            return dt
+    return None
 
 
 def main(argv: list | None = None) -> int:
@@ -357,24 +649,28 @@ def main(argv: list | None = None) -> int:
     asof = args.asof or date.today().isoformat()
     research, vrec = vintage_is_research(root)
     if research:
-        log(f"RESEARCH-GRADE vintage detected (vendor={vrec.get('vendor')!r}, "
-            f"research_grade={vrec.get('research_grade')}) — the source vendor has NO "
-            f"delisted list: this universe is ACTIVE-ONLY and survivorship-biased "
-            f"(v3 §4.5/§12.8). delist_idx is marked UNAVAILABLE for the S5 delist-mask.")
-    log(f"loading bars from {root}/eod …")
-    bars = load_all_bars(root)
+        log(
+            f"REFUSED: legacy research-grade/yfinance vintage detected "
+            f"(vendor={vrec.get('vendor')!r}, research_grade={vrec.get('research_grade')}) — "
+            f"retired under v4.3 sole-vendor EODHD PIT policy."
+        )
+        return 2
+    vintage_end = _vintage_ingest_date(vrec)
+    log(f"streaming bars from {root}/eod …")
     splits_by_symbol = load_all_splits(root)
-    log(f"loaded {len(bars)} bars, {bars['symbol'].nunique() if not bars.empty else 0} symbols, "
-        f"{len(splits_by_symbol)} cached splits file(s)")
-
-    ranked, quarantine = build_ranked_table(
-        bars,
+    symbol_metadata = load_symbol_metadata(root)
+    ranked, quarantine, total_bars, total_symbols = build_ranked_table_from_warehouse(
+        root,
         asof,
-        research_grade=research,
         min_bars=args.min_bars,
         min_avg_dollar_volume=args.min_avg_dollar_volume,
         splits_by_symbol=splits_by_symbol,
+        symbol_metadata=symbol_metadata,
+        vintage_end=vintage_end,
     )
+    log(f"scanned {total_bars} bars, {total_symbols} symbols, "
+        f"{len(splits_by_symbol)} cached splits file(s), "
+        f"{len(symbol_metadata)} symbol metadata entry(ies)")
     n_non_common = int(ranked.attrs.get("non_common_excluded", 0))
     n_splits_verified = int(ranked.attrs.get("splits_verified_symbols", 0))
     n_splits_missing = int(ranked.attrs.get("splits_missing_symbols", 0))
@@ -418,23 +714,13 @@ def main(argv: list | None = None) -> int:
 
     n_ended = int(ranked["ended_before_asof"].sum())
     n_ended_top = int(top["ended_before_asof"].sum())
-    if research:
-        survivorship = (
-            "BIASED — research-grade vintage (vendor has no delisted list): the "
-            "ingested universe is active-only, so names delisted inside the window "
-            "are absent entirely (v3 §4.5/§12.8). delist_idx unavailable for the "
-            "S5 delist-mask: research-vintage trials must NOT claim survivorship-free "
-            "S5 registry depth."
-        )
-        window_note = (f"research-grade vintage vendor={vrec.get('vendor')!r} "
-                       f"scope={vrec.get('scope_id')!r} period={vrec.get('period')!r}")
-    else:
-        survivorship = ("none — names whose series ended before asof stay in the "
-                        "ranking with ended_before_asof/delisted flags and their last_date")
-        if vrec.get("plan") == "paid":
-            window_note = f"paid plan: deep-history EOD window {vrec.get('window')}"
-        else:
-            window_note = "free tier: past-1-year EOD only; deep-history ranking needs a paid plan"
+    survivorship = ("none — names whose series ended before asof stay in the "
+                    "ranking with ended_before_asof/delisted flags and their last_date")
+    window_note = (
+        f"EODHD PIT window {vrec.get('window')}"
+        if vrec.get("window") is not None
+        else "EODHD PIT warehouse"
+    )
     manifest = {
         "asof": asof,
         "n": args.n,
@@ -456,6 +742,9 @@ def main(argv: list | None = None) -> int:
             "thresholds": {
                 "eodhd_sentinel_price": EODHD_SENTINEL_PRICE,
                 "max_single_day_price_mult": MAX_SINGLE_DAY_PRICE_MULT,
+                "max_split_exdate_price_mult": MAX_SPLIT_EXDATE_PRICE_MULT,
+                "max_single_bar_dv_pre_2010_usd": MAX_SINGLE_BAR_DV_PRE_2010_USD,
+                "max_single_bar_dv_2010_2017_usd": MAX_SINGLE_BAR_DV_2010_2017_USD,
                 "max_single_bar_dollar_volume_usd": MAX_SINGLE_BAR_DOLLAR_VOLUME_USD,
                 "min_median_raw_close_usd": MIN_MEDIAN_RAW_CLOSE_USD,
             },
@@ -463,17 +752,20 @@ def main(argv: list | None = None) -> int:
         "symbols_ranked": int(len(ranked)),
         "symbols_ended_before_asof": n_ended,
         "top_n_contains_ended_names": n_ended_top,
-        "research_grade": research,
+        "research_grade": False,
         "vendor": vrec.get("vendor"),
-        "delist_idx_available": not research,
+        "delist_idx_available": True,
         "survivorship_bias": survivorship,
         "window_note": window_note,
         "built_utc": datetime.now(timezone.utc).isoformat(),
     }
     wh.write_json_atomic(manifest, os.path.join(uroot, "manifest.json"))
-    rec = wh.write_vintage(root, extra={"built_by": "universe", "universe": manifest,
-                                       **({"vendor": vrec.get("vendor"),
-                                           "research_grade": True} if research else {})})
+    vintage_extra: dict = {
+        k: v for k, v in vrec.items() if k not in _VOLATILE_VINTAGE_KEYS
+    }
+    vintage_extra["built_by"] = "universe"
+    vintage_extra["universe"] = manifest
+    rec = wh.write_vintage(root, extra=vintage_extra)
 
     log(f"ranked {len(ranked)} symbols as of {asof} ({n_ended} ended before asof — kept, flagged); "
         f"top {len(top)} written ({n_ended_top} ended names inside top-N)")

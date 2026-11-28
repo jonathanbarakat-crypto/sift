@@ -430,7 +430,7 @@ def main(argv: list | None = None) -> int:
                 "dollar_volume_basis": DOLLAR_VOLUME_BASIS,
                 "tickers_requested": len(symbols),
                 "results": results,
-                "calls_used_this_run": client.calls_made,
+                "calls_used_this_run": client.calls_this_session,
             })
             log(f"splits backfill done: {results} | calls used: {client.calls_made}/{client.max_calls} | "
                 f"vintage {rec['vintage'][:16]}…")
@@ -499,7 +499,7 @@ def main(argv: list | None = None) -> int:
             "fetch_splits": do_splits,
             "tickers_requested": len(symbols),
             "results": results,
-            "calls_used_this_run": client.calls_made,
+            "calls_used_this_run": client.calls_this_session,
         })
         log(f"done: {results} | calls used: {client.calls_made}/{client.max_calls} | "
             f"vintage {rec['vintage'][:16]}…")

@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from typing import Any, Optional
 
 import requests
@@ -126,38 +127,57 @@ class EodhdClient:
         self.session = session if session is not None else requests.Session()
         self.timeout = timeout
         self.calls_made = 0
+        self.calls_this_session = 0
+        self._lock = threading.Lock()
+        self._state_date = self._state_key_today()
         if state_file:
-            self.calls_made = self._load_state().get("calls_today", 0)
+            st = self._load_state()
+            self._state_date = str(st.get("date") or self._state_key_today())
+            self.calls_made = int(st.get("calls_today", 0))
 
     # ------------------------------------------------------------------ state
     def _state_key_today(self) -> str:
         from datetime import datetime, timezone
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    def _rollover_if_new_utc_day(self) -> None:
+        today = self._state_key_today()
+        if today > self._state_date:
+            self._state_date = today
+            self.calls_made = 0
+
     def _load_state(self) -> dict:
+        today = self._state_key_today()
         if not self.state_file or not os.path.exists(self.state_file):
-            return {"date": self._state_key_today(), "calls_today": 0}
+            return {"date": today, "calls_today": 0}
         try:
             with open(self.state_file, "r", encoding="utf-8") as f:
                 st = json.load(f)
         except Exception:
             st = {}
-        if st.get("date") != self._state_key_today():
-            st = {"date": self._state_key_today(), "calls_today": 0}
+        if not isinstance(st, dict):
+            st = {}
+        st_date = str(st.get("date") or "")
+        if not st_date or st_date < today:
+            st = {"date": today, "calls_today": 0}
         return st
 
     def _save_state(self) -> None:
         if not self.state_file:
             return
-        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-        st = {"date": self._state_key_today(), "calls_today": self.calls_made}
-        tmp = self.state_file + ".tmp"
+        parent = os.path.dirname(self.state_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        st = {"date": self._state_date, "calls_today": self.calls_made}
+        tmp = f"{self.state_file}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f)
         os.replace(tmp, self.state_file)
 
     def calls_remaining(self) -> int:
-        return max(0, self.max_calls - self.calls_made)
+        with self._lock:
+            self._rollover_if_new_utc_day()
+            return max(0, self.max_calls - self.calls_made)
 
     # ------------------------------------------------------------------ calls
     def get(self, path: str, params: Optional[dict] = None, deep_history: bool = False) -> Any:
@@ -168,13 +188,18 @@ class EodhdClient:
         marks pre-1-year probes: a 403/limit there raises DeepHistoryBlocked
         (expected on the free tier — do not bypass).
         """
-        if self.calls_remaining() <= 0:
-            raise CallBudgetExceeded(
-                f"API call budget exhausted: {self.calls_made}/{self.max_calls} calls used "
-                f"({self.plan}-plan hard limit {PLAN_DAILY_CALLS[self.plan]}/day). "
-                "Re-run tomorrow or lower the workload; cached parquet files are reused "
-                "without spending calls."
-            )
+        with self._lock:
+            self._rollover_if_new_utc_day()
+            if self.calls_made >= self.max_calls:
+                raise CallBudgetExceeded(
+                    f"API call budget exhausted: {self.calls_made}/{self.max_calls} calls used "
+                    f"({self.plan}-plan hard limit {PLAN_DAILY_CALLS[self.plan]}/day). "
+                    "Re-run tomorrow or lower the workload; cached parquet files are reused "
+                    "without spending calls."
+                )
+            self.calls_made += 1
+            self.calls_this_session += 1
+            self._save_state()
         q = {"fmt": "json", "api_token": self._token}
         if params:
             q.update({k: v for k, v in params.items() if v is not None})
@@ -183,8 +208,6 @@ class EodhdClient:
             r = self.session.get(url, params=q, timeout=self.timeout)
         except requests.RequestException as e:
             raise EodhdError(f"EODHD request failed: {type(e).__name__}: {e}", url=url) from e
-        self.calls_made += 1
-        self._save_state()
         if r.status_code == 403 or r.status_code == 429:
             if deep_history:
                 raise DeepHistoryBlocked(

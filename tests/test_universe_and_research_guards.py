@@ -70,18 +70,13 @@ def test_vintage_is_research_detection(tmp_path):
 
 
 def test_universe_research_vintage_flags_delist_idx_unavailable(tmp_path):
+    """Legacy research-grade/yfinance vintages fail closed in universe.main()."""
     root = str(tmp_path / "wh")
     _seed_research_warehouse(root)
     rc = universe.main(["--warehouse", root, "--n", "10", "--asof", "2026-11-15"])
-    assert rc == 0
-    ranked = wh.read_parquet(os.path.join(root, "universe", "ranked_2026-11-15.parquet"))
-    assert "delist_idx_available" in ranked.columns
-    assert ranked["delist_idx_available"].eq(False).all()  # never survivorship-free
-    manifest = wh.read_json(os.path.join(root, "universe", "manifest.json"))
-    assert manifest["research_grade"] is True
-    assert manifest["vendor"] == "yfinance"
-    assert manifest["delist_idx_available"] is False
-    assert "BIASED" in manifest["survivorship_bias"]
+    assert rc != 0
+    assert not os.path.exists(os.path.join(root, "universe", "ranked_2026-11-15.parquet"))
+    assert not os.path.exists(os.path.join(root, "universe", "manifest.json"))
     vrec = wh.read_json(os.path.join(root, "vintage.json"))
     assert vrec["research_grade"] is True and vrec["vendor"] == "yfinance"
 
