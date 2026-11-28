@@ -111,6 +111,12 @@ def valid_window_slice(mask: np.ndarray) -> tuple[int, int]:
     return start, start + first_bad_rel
 
 
+def common_valid_window(mask: np.ndarray) -> tuple[int, int]:
+    """Contiguous `(start, end)` bar slice across valid legs without reading
+    post-delist bars."""
+    return valid_window_slice(mask)
+
+
 def valid_returns(prices: np.ndarray, delist_idx: np.ndarray | None = None,
                   mask: np.ndarray | None = None) -> np.ndarray:
     """Log returns with post-delist cells set to NaN (never zero-filled — a

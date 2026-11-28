@@ -58,15 +58,17 @@ from sift.cards.vault import VaultError
 from sift.engine import first_run
 from sift.gauntlet import config as cfg
 from sift.gauntlet import lead_lag as ll
+from sift.gauntlet import s5 as s5stats
 from sift.gauntlet import stats
 from sift.gauntlet.runner import GauntletRunner, StageResult
 from sift.registry import Ledger, config_hash_of
 from sift.web.compliance import ComplianceError, guard_api_payload
 from sift.web.telemetry import TelemetryStore
 
-ENGINE_VERSION = "gate1-beta-api-v1"
+ENGINE_VERSION = "gate1-beta-api-v4.4"
 ALLOWED_FAMILIES = ("pairs", "lead_lag")
-ALLOWED_SCOPES = ("free_5y_top1k", "free_1y_top1k")
+ALLOWED_SCOPES = cfg.HORIZON_SCOPES
+DEFAULT_SCOPE = "horizon_5y_top1k"
 ALLOWED_FORMATIONS = (40, 60, 80)
 ALLOWED_OPEN_Z = (1.5, 2.0, 2.5)
 ALLOWED_CLOSE_Z = (0.3, 0.5, 0.8)
@@ -75,7 +77,7 @@ LEAD_LAG_ALLOWED_FORMATIONS = cfg.LEAD_LAG_FORMATIONS
 LEAD_LAG_ALLOWED_OPEN_Z = cfg.LEAD_LAG_OPEN_Z
 MINING_MODES = ("direct", "anchored", "uniform_random")
 HOLDOUT_BARS = cfg.BARS_PER_YEAR  # 252-bar frozen holdout (soundness #10)
-REGISTRY_DEPTH_BARS = cfg.scope_T("registry_depth")  # 4032 bars
+REGISTRY_DEPTH_BARS = cfg.scope_T("horizon_25y_top1k")  # 6300 bars (25Y)
 MIN_MARKET_BREADTH = 10  # minimum other active names for leave-two-out PIT market return
 
 MAX_CACHED_CHANNELS = 128
@@ -159,6 +161,7 @@ class CandidateMeta:
     is_example: bool
     synthetic_example: bool
     data_source: str
+    available_horizons: tuple[int, ...] = (5, 10, 15, 25)
 
 
 @dataclass
@@ -179,6 +182,7 @@ class _PairInput:
     full_spread_returns: np.ndarray | None
     delist_idx: np.ndarray | None = None
     holdout_baseline: dict[str, Any] | None = None
+    horizon_provenance: dict[str, Any] | None = None
     panel_corr: np.ndarray | None = None
     m_screened: int = 1
     current_abs_z: float | None = None
@@ -538,11 +542,31 @@ def _load_delist_preserving_panel(
     return arr, list(panel.columns), delist_idx
 
 
+def _horizon_provenance(
+    scope_id: str, available_horizons: list[int] | tuple[int, ...]
+) -> dict[str, Any]:
+    h_years = cfg.horizon_years(scope_id)
+    avail = sorted(int(h) for h in available_horizons)
+    if h_years == 25:
+        status = "full_depth"
+    elif h_years is not None and any(h > h_years for h in avail):
+        status = "deeper_available"
+    elif h_years is not None:
+        status = "listing_limited"
+    else:
+        status = None
+    return {
+        "horizon_years": h_years,
+        "available_horizons": avail,
+        "history_status": status,
+    }
+
+
 def _synth_cointegrated(
     scope_id: str, formation: int, open_z: float, close_z: float
 ) -> _PairInput:
-    """Planted persistent AR(1) pair (synthetic example preset — survives S0-S5)."""
-    t_disc = REGISTRY_DEPTH_BARS
+    """Planted persistent AR(1) pair (synthetic example preset — survives all 4 horizons)."""
+    t_disc = max(REGISTRY_DEPTH_BARS, cfg.scope_T(scope_id))
     t_total = t_disc + HOLDOUT_BARS
     t_scope = cfg.scope_T(scope_id)
     rng = np.random.Generator(np.random.PCG64(7))
@@ -555,7 +579,7 @@ def _synth_cointegrated(
     px = 100.0 * np.exp(lx)
     py = px * np.exp(s / 100.0)
     prices_all = np.column_stack([px, py])
-    # Lock trailing 252 bars as frozen holdout (never enters S0-S5 discovery/validation)
+    # Lock trailing 252 bars as frozen holdout (never enters discovery/validation)
     prices_full = prices_all[:t_disc]
     holdout_prices = prices_all[t_disc:]
     prices_scope = prices_full[-t_scope:]
@@ -596,6 +620,7 @@ def _synth_cointegrated(
         full_spread_returns=_spread_returns(prices_full),
         delist_idx=np.array([t_disc, t_disc], dtype=int),
         holdout_baseline=hb,
+        horizon_provenance=_horizon_provenance(scope_id, (5, 10, 15, 25)),
         panel_corr=np.eye(3, dtype=float),
         m_screened=3,
         current_abs_z=_latest_abs_z(
@@ -1002,14 +1027,15 @@ class PairCatalog:
                 label="Guided example — persistent co-movement pair (synthetic)",
                 description=(
                     "Pre-loaded guided first-run example on synthetic series "
-                    "designed to exercise S0-S4 plus automatic S5 full-depth validation."
+                    "designed to exercise all four multi-horizon gauntlets (5Y–25Y)."
                 ),
                 family="pairs",
-                default_scope="free_5y_top1k",
+                default_scope=DEFAULT_SCOPE,
                 sector_bucket="cross_sectional_pairs_aggregate",
                 is_example=True,
                 synthetic_example=True,
                 data_source="synthetic_example",
+                available_horizons=(5, 10, 15, 25),
             ),
             CandidateMeta(
                 candidate_id="example-pair-noise",
@@ -1019,25 +1045,27 @@ class PairCatalog:
                     "kill at the discovery screen or permutation null."
                 ),
                 family="pairs",
-                default_scope="free_5y_top1k",
+                default_scope=DEFAULT_SCOPE,
                 sector_bucket="cross_sectional_pairs_aggregate",
                 is_example=False,
                 synthetic_example=True,
                 data_source="synthetic_example",
+                available_horizons=(5, 10, 15, 25),
             ),
             CandidateMeta(
                 candidate_id="example-pair-regime",
-                label="Regime-decay example — passes 5y, flagged by automatic S5 (synthetic)",
+                label="Regime-decay example — horizon contrast pair (synthetic)",
                 description=(
-                    "Synthetic pair whose coupling holds in a recent window but "
-                    "decays over full history, illustrating automatic S5 amber review."
+                    "Synthetic pair whose coupling holds in a recent horizon but "
+                    "decays over deeper history, illustrating multi-horizon contrast."
                 ),
                 family="pairs",
-                default_scope="free_5y_top1k",
+                default_scope=DEFAULT_SCOPE,
                 sector_bucket="cross_sectional_pairs_aggregate",
                 is_example=False,
                 synthetic_example=True,
                 data_source="synthetic_example",
+                available_horizons=(5, 10, 15, 25),
             ),
             CandidateMeta(
                 candidate_id="example-lead-lag-directed",
@@ -1071,6 +1099,7 @@ class PairCatalog:
                 "is_example": m.is_example,
                 "synthetic_example": m.synthetic_example,
                 "data_source": m.data_source,
+                "available_horizons": list(m.available_horizons),
             }
             for m in self._meta.values()
         ]
@@ -1491,15 +1520,24 @@ class PairCatalog:
             disc_full = full_pair
             holdout_used = 0
 
-        # Leading valid pre-delist discovery bars for the pair (no post-delist leak).
-        valid_mask = np.all(np.isfinite(disc_full), axis=1)
-        valid_disc = disc_full[valid_mask]
+        # Contiguous pre-delist discovery bars from common inception
+        # (v4.4: trims leading pre-listing NaNs for post-2000 listings while
+        # strictly masking post-delist rows — F-DELIST).
+        disc_delist = np.minimum(pair_delist, disc_full.shape[0])
+        disc_mask = s5stats.delist_mask(disc_full, disc_delist)
+        w_start, w_end = s5stats.common_valid_window(disc_mask)
+        valid_disc = disc_full[w_start:w_end]
         if valid_disc.shape[0] < required_bars:
             # Fail closed: NEVER silently shrink a scope window under a false label.
             raise MiningError(
                 "Insufficient warehouse history for the requested scope.", 400
             )
         scope_pair = valid_disc[-required_bars:]
+        avail_horizons = [
+            h for h in (5, 10, 15, 25)
+            if valid_disc.shape[0] >= h * cfg.BARS_PER_YEAR
+        ]
+        provenance = _horizon_provenance(scope_id, avail_horizons)
 
         ps = first_run.pair_series(scope_pair, 0, 1, formation)
         x, y = scope_pair[:, 0], scope_pair[:, 1]
@@ -1508,10 +1546,9 @@ class PairCatalog:
             scope_pair, open_z=open_z, close_z=close_z
         )["gross"][formation:]
 
-        # S5 requires genuine full registry_depth history (>= 4032 discovery bars)
-        # and must NEVER receive frozen holdout bars (soundness #10).
-        has_full_depth = disc_full.shape[0] >= REGISTRY_DEPTH_BARS
-        disc_delist = np.minimum(pair_delist, disc_full.shape[0])
+        # Full-depth slice for provenance / legacy S5 if ever requested (never
+        # includes frozen holdout bars — soundness #10).
+        has_full_depth = valid_disc.shape[0] >= REGISTRY_DEPTH_BARS
         params: dict[str, Any] = {
             "pair": [si.upper(), sj.upper()],
             "formation": formation,
@@ -1538,6 +1575,7 @@ class PairCatalog:
             full_spread_returns=_spread_returns(disc_full) if has_full_depth else None,
             delist_idx=disc_delist if has_full_depth else None,
             holdout_baseline=holdout_baseline,
+            horizon_provenance=provenance,
             panel_corr=self._wh_panel_corr,
             m_screened=self._wh_m_screened,
             current_abs_z=self.compute_live_abs_z_for_pair(
@@ -2877,6 +2915,7 @@ class MiningManager:
                     full_market_returns=pair_in.full_market_returns,
                     delist_idx=pair_in.delist_idx,
                     holdout_baseline=pair_in.holdout_baseline,
+                    horizon_provenance=pair_in.horizon_provenance,
                     on_stage=_on_stage,
                 )
             else:
@@ -2897,6 +2936,7 @@ class MiningManager:
                     full_spread_returns=pair_in.full_spread_returns,
                     delist_idx=pair_in.delist_idx,
                     holdout_baseline=pair_in.holdout_baseline,
+                    horizon_provenance=pair_in.horizon_provenance,
                     on_stage=_on_stage,
                 )
             verdict = str(verdict_dict["verdict"])

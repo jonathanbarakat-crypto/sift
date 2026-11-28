@@ -71,9 +71,12 @@ SILVER_DSR, SILVER_T_NET = 0.95, 3.0       # deprecated alias: the admission gat
 
 def s4_passed(detail: dict, scope_id: str) -> bool:
     """S4's pre-registered bar, evaluated on the recorded stage detail:
-    net SR > S4_NET_SR_MIN AND |t_net| >= tau_cal(scope) AND MinTRL <= T
-    (or MinTRL <= T_eff when HAC is active, e.g. `lead_lag`).
-    UNCHANGED thresholds — in v4.2 this is an evidence bar, not a kill."""
+    - net SR > S4_NET_SR_MIN AND |t_net| >= tau_cal(scope) AND MinTRL <= T
+      (or MinTRL <= min(T_eff, T) when HAC is active, e.g. `lead_lag`).
+    - On v4.4 canonical horizon scopes (`horizon_*`), ALSO requires in-horizon
+      CSCV PBO <= S4_PBO_MAX (fail closed on None) AND 5-block sub-window
+      consistency (`consistency_silver_ok` True, fail closed on None/False).
+    In v4.2/v4.4 this is an evidence bar, not a kill."""
     sr_ann = detail.get("sr_ann")
     t_net = detail.get("t_net")
     min_trl = detail.get("min_trl")
@@ -88,7 +91,21 @@ def s4_passed(detail: dict, scope_id: str) -> bool:
         sample_cap = min(float(raw_teff), float(T))
     else:
         sample_cap = float(T)
-    return (sr_ann > cfg.S4_NET_SR_MIN) and (abs(t_net) >= tau) and (min_trl <= sample_cap)
+    base_ok = (
+        (sr_ann > cfg.S4_NET_SR_MIN)
+        and (abs(t_net) >= tau)
+        and (min_trl <= sample_cap)
+    )
+    if not base_ok:
+        return False
+    if cfg.is_horizon_scope(scope_id):
+        pbo = detail.get("pbo")
+        cons_ok = detail.get("consistency_silver_ok")
+        if pbo is None or pbo > cfg.S4_PBO_MAX:
+            return False
+        if not cons_ok:
+            return False
+    return True
 
 
 def survivor_class_for(*, s4_pass: bool, s3_pass: bool, s5_pass: bool | None) -> str:

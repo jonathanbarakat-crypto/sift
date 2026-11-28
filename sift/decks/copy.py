@@ -349,7 +349,33 @@ DECK_GLOSSARY: dict[str, str] = {
         "every 21 trading days. Fixed rules are what make the test "
         "pre-registered."
     ),
+    "effective deck horizon": (
+        "The common overlap window used to stress-test a mixed-horizon deck — "
+        "equal to the narrowest horizon among the deck's cards, evaluated with "
+        "that horizon's credibility-scaled threshold."
+    ),
 }
+
+
+def deck_horizon_label(
+    horizon_bucket: str,
+    effective_horizon_years: int | None = None,
+    handle: str | None = None,
+) -> str:
+    """Honest horizon label for deck faces and summaries (v4.4 §6).
+    Pure buckets read 'pure 25Y deck'; mixed buckets state their effective
+    common test window ('mixed deck — tested over 5Y')."""
+    _require_flag(handle)
+    hb = str(horizon_bucket).strip().lower()
+    if hb == "mixed":
+        if effective_horizon_years is not None:
+            return assert_deck_copy_clean(
+                f"mixed deck — tested over {int(effective_horizon_years)}Y"
+            )
+        return assert_deck_copy_clean("mixed-horizon deck")
+    if hb in ("5y", "10y", "15y", "25y"):
+        return assert_deck_copy_clean(f"pure {hb.upper()} deck")
+    raise DeckCopyError(f"unknown deck horizon {horizon_bucket!r} — refused")
 
 
 def deck_glossary(handle: str | None = None) -> dict[str, str]:
@@ -594,6 +620,7 @@ __all__ = [
     "deck_event_copy",
     "deck_explainer",
     "deck_glossary",
+    "deck_horizon_label",
     "deck_rank_label",
     "deck_rank_phrase",
     "deck_telemetry_caveat",

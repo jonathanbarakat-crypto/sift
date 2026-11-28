@@ -241,7 +241,7 @@ def test_mining_survivor_sse_vault_connections_and_isolation(client: TestClient)
     r_start = client.post(
         "/api/mining/runs",
         headers=h_alice,
-        json={"example": True, "scope_id": "free_5y_top1k"},
+        json={"example": True, "scope_id": "horizon_5y_top1k"},
     )
     assert r_start.status_code == 202
     run_meta = r_start.json()["run"]
@@ -316,7 +316,7 @@ def test_mining_survivor_sse_vault_connections_and_isolation(client: TestClient)
     r_dup = client.post(
         "/api/mining/runs",
         headers=h_alice,
-        json={"example": True, "scope_id": "free_5y_top1k"},
+        json={"example": True, "scope_id": "horizon_5y_top1k"},
     )
     assert r_dup.status_code == 202
     assert r_dup.json()["run"]["cached"] is True
@@ -335,7 +335,7 @@ def test_honest_kill_framing_and_kill_rate_opt_in(client: TestClient):
     r_start = client.post(
         "/api/mining/runs",
         headers=h,
-        json={"candidate_id": "example-pair-noise", "scope_id": "free_5y_top1k"},
+        json={"candidate_id": "example-pair-noise", "scope_id": "horizon_5y_top1k"},
     )
     assert r_start.status_code == 202
     snap = _wait_run(client, r_start.json()["run"]["run_id"], h)

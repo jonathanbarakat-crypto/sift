@@ -85,18 +85,25 @@ def _kfmt(n: int) -> str:
     return f"{n//1000}k" if n >= 1000 else str(n)
 
 
-def scope_id_for_source(source: str, window: str, top_n: int | None = None) -> str:
-    """Derive the honest scope id from source + window.
+def scope_id_for_source(source: str, window: str, top_n: int | None = None,
+                        horizon: str | None = None) -> str:
+    """Derive the honest scope id from source + horizon/window.
 
-    Production EODHD keeps its registered production scope ids
-    (``free_1y_top1k``). A research source (yf/yfinance) MUST get a
-    ``research_``-prefixed id (e.g. ``research_5y_top1k``) so a trial can
-    never be mislabeled as production scope (``free_1y_top1k``/``pro_full``).
+    v4.4: when `horizon` is one of ('5y', '10y', '15y', '25y') on production
+    EODHD, returns the canonical `horizon_<H>_top1k` scope id.
     """
     spec = SOURCES.get(source)
     if spec is None:
         raise ValueError(f"unknown --source {source!r}; expected one of {sorted(SOURCES)}")
     if not spec["research_grade"]:
+        if horizon is not None:
+            h_key = str(horizon).strip().lower()
+            if h_key not in cfg.DECK_HORIZON_YEARS:
+                raise ValueError(
+                    f"unknown --horizon {horizon!r}; expected one of "
+                    f"{sorted(cfg.DECK_HORIZON_YEARS)}"
+                )
+            return cfg.horizon_scope_for_years(cfg.DECK_HORIZON_YEARS[h_key])
         return spec["default_scope"]
     tag = window
     if top_n:
@@ -244,11 +251,15 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
               max_pairs: int, formation: int, s2_B: int, measurements_path: str,
               exchange: str = "US", max_universe: int = 1000,
               source: str = "eodhd", window: str = "1y",
+              horizon: str | None = None,
               holdout_bars: int = 0,
               cards_path: str | None = None) -> dict:
     t_start = time.perf_counter()
     vintage = wh.read_vintage(warehouse_root) or "no-vintage"
-    scope_id = scope_id_for_source(source, window, top_n=max_universe if source != "eodhd" else None)
+    scope_id = scope_id_for_source(
+        source, window, top_n=max_universe if source != "eodhd" else None,
+        horizon=horizon,
+    )
     research = source_is_research(source)
     log(f"data vintage: {vintage[:16]}…  scope={scope_id} family={FAMILY} source={source}"
         + ("  [RESEARCH-GRADE: yfinance/Yahoo — not production data]" if research else ""))
@@ -527,6 +538,8 @@ def main(argv=None) -> int:
     ap.add_argument("--source", default="eodhd", choices=sorted(SOURCES),
                     help="data source: 'eodhd' (production vendor, default) or 'yf' "
                          "(yfinance/Yahoo RESEARCH-ONLY — scope id gets a research_ prefix)")
+    ap.add_argument("--horizon", default=None, choices=["5y", "10y", "15y", "25y"],
+                    help="v4.4 canonical EODHD multi-horizon scope (5y/10y/15y/25y -> horizon_<H>_top1k)")
     ap.add_argument("--window", default="1y",
                     help="window tag used to derive the scope id for research sources "
                          "(e.g. '5y' -> research_5y_top<N>; default '1y'; ignored for eodhd)")
@@ -546,7 +559,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     run_pairs(args.warehouse, args.universe, args.ledger, args.max_pairs,
               args.formation, args.s2_B, args.measurements, max_universe=args.max_universe,
-              source=args.source, window=args.window,
+              source=args.source, window=args.window, horizon=args.horizon,
               holdout_bars=args.holdout_bars, cards_path=args.cards)
     return 0
 

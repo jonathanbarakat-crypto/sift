@@ -1027,3 +1027,55 @@ def cscv_pbo(
     if not combos:
         return None
     return float(np.mean(np.array(combos) >= 0.0))
+
+
+def subwindow_consistency(
+    net_returns: np.ndarray,
+    *,
+    n_blocks: int = cfg.SUBWINDOW_BLOCKS,
+    min_pos_silver: int = cfg.SUBWINDOW_MIN_POS_SILVER,
+    max_share_silver: float = cfg.SUBWINDOW_MAX_SHARE_SILVER,
+    min_pos_platinum: int = cfg.SUBWINDOW_MIN_POS_PLATINUM,
+    max_share_platinum: float = cfg.SUBWINDOW_MAX_SHARE_PLATINUM,
+) -> dict:
+    """v4.4 §3.2 anti-fluke sub-window consistency gate.
+
+    Partitions finite `net_returns` into `n_blocks` (default 5) contiguous
+    equal blocks (`5x1y`, `5x2y`, `5x3y`, `5x5y` across the four canonical
+    horizons). Computes:
+      - `n_positive`: number of blocks with strictly positive cumulative net return
+      - `max_positive_share`: max_k max(R_k, 0) / sum_k max(R_k, 0) (1.0 if <= 0)
+      - `silver_ok`:   n_positive >= 3 AND max_positive_share <= 0.60
+      - `platinum_ok`: n_positive >= 4 AND max_positive_share <= 0.50
+
+    Fails closed when fewer than `n_blocks * 2` finite bars are supplied.
+    """
+    r = np.asarray(net_returns, float)
+    r = r[np.isfinite(r)]
+    k = int(n_blocks)
+    if k < 1 or r.size < k * 2:
+        return {
+            "n_blocks": k,
+            "n_positive": 0,
+            "max_positive_share": 1.0,
+            "block_returns": [],
+            "silver_ok": False,
+            "platinum_ok": False,
+        }
+    b = r.size // k
+    trimmed = r[r.size - b * k:]
+    block_rets = trimmed.reshape(k, b).sum(axis=1)
+    n_pos = int(np.sum(block_rets > 0.0))
+    pos_only = np.maximum(block_rets, 0.0)
+    pos_sum = float(pos_only.sum())
+    max_share = float(pos_only.max() / pos_sum) if pos_sum > 0.0 else 1.0
+    silver_ok = bool(n_pos >= min_pos_silver and max_share <= max_share_silver)
+    platinum_ok = bool(n_pos >= min_pos_platinum and max_share <= max_share_platinum)
+    return {
+        "n_blocks": k,
+        "n_positive": n_pos,
+        "max_positive_share": max_share,
+        "block_returns": [float(x) for x in block_rets],
+        "silver_ok": silver_ok,
+        "platinum_ok": platinum_ok,
+    }

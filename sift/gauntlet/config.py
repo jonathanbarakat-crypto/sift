@@ -9,25 +9,25 @@ never weakened (S5 wired in sift/gauntlet/runner.py::run_s5, task 3/8).
 
 from __future__ import annotations
 
+import math
+
 BARS_PER_YEAR = 252
 
-# Scope table (design doc §1): (scope_id -> window length in bars)
+# Scope table (design doc §1 + v4.4 multi-horizon amendment §2):
+# (scope_id -> window length in bars)
 SCOPE_T = {
-    # Production free-tier scope (engine default, first_run.SCOPE_ID): the
-    # EODHD free tier serves ONLY the trailing ~1y of daily EOD (deep
-    # history 403s with DeepHistoryBlocked), and the engine's default
-    # window/holdout is 1y / 252 bars — so the honest bar count is ONE
-    # trading year (252), NOT the paid-plan full-history window. The paid
-    # EODHD window (2000-01-01..today) stays mapped to its own entries
-    # (pro_full / registry_depth, 4032) — issue #58 scoping decision.
+    # v4.4 canonical EODHD PIT multi-horizon scopes (5Y / 10Y / 15Y / 25Y).
+    # 25Y (6300 bars) + 1Y frozen holdout (252 bars) = 6552 bars (~26.0y),
+    # fitting cleanly inside the 2000-01-01..present EODHD warehouse.
+    "horizon_5y_top1k": 5 * BARS_PER_YEAR,     # 1260 bars (5y)
+    "horizon_10y_top1k": 10 * BARS_PER_YEAR,   # 2520 bars (10y)
+    "horizon_15y_top1k": 15 * BARS_PER_YEAR,   # 3780 bars (15y)
+    "horizon_25y_top1k": 25 * BARS_PER_YEAR,   # 6300 bars (25y)
+    # Historical / test-suite scope entries retained for internal harness tests:
     "free_1y_top1k": BARS_PER_YEAR,  # 252 — trailing 1 year, ~252 daily bars
     "free_5y_top1k": 1260,     # trailing 5 years, ~1260 daily bars
-    "pro_full": 4032,          # full history 2010-01-01..2025-12-31 (paid plan)
-    "registry_depth": 4032,    # S5 validation scope (same data as pro_full)
-    # RESEARCH-only scope (yfinance/Yahoo 5y feed, task t_bb9ebe51): same ~5y
-    # bar count as free_5y_top1k but a DIFFERENT vendor with no delisted list
-    # — the research_ prefix makes it impossible to confuse with production
-    # scopes; S4's hurdle matches the 5y window.
+    "pro_full": 4032,          # full history 2010-01-01..2025-12-31
+    "registry_depth": 4032,    # legacy S5 validation scope
     "research_5y_top1k": 1260,
     # SYNTHETIC-only scopes for guided onboarding examples: completely isolated
     # from production stratum_stats / stratum_epoch / BH-FDR pools.
@@ -35,6 +35,54 @@ SCOPE_T = {
     "synthetic_5y": 1260,
     "synthetic_registry_depth": 4032,
 }
+
+# ---------------------------------------------------------------------------
+# v4.4 Multi-Horizon constants (cards-decks-amendment-v4.4.md §2-§3)
+# ---------------------------------------------------------------------------
+HORIZON_SCOPES = (
+    "horizon_5y_top1k",
+    "horizon_10y_top1k",
+    "horizon_15y_top1k",
+    "horizon_25y_top1k",
+)
+HORIZON_YEARS = {
+    "horizon_5y_top1k": 5,
+    "horizon_10y_top1k": 10,
+    "horizon_15y_top1k": 15,
+    "horizon_25y_top1k": 25,
+}
+HORIZON_SCOPE_FOR_YEARS = {y: sid for sid, y in HORIZON_YEARS.items()}
+
+# Horizon-matched CSCV block counts S (even, <= T/formation):
+HORIZON_CSCV_S = {
+    5: 10,    # 6-month blocks on 5Y
+    10: 12,   # 10-month blocks on 10Y
+    15: 16,   # ~11-month blocks on 15Y
+    25: 16,   # ~1.5-year blocks on 25Y
+}
+
+# Exact Bayesian credibility-scaled hurdle constants (v4.4 §3.1):
+# Prior theta ~ N(0, sigma_0^2) with sigma_0 = 0.50 -> Y0 = 1/sigma_0^2 = 4.0y.
+# Likelihood SR_hat | theta ~ N(theta, 1/Y), t_Y = SR_hat * sqrt(Y).
+# Posterior z-score z_post = t_Y / sqrt(1 + Y0 / Y).
+# Equating z_post(t_Y, Y) = z_post(B, Y_anchor) at Y_anchor = 25.0y gives:
+#   t_hurdle(B, Y) = B * sqrt((1 + Y0 / Y) / (1 + Y0 / Y_anchor)).
+# Pre-registered, constant, N-independent (never a function of stratum N).
+HORIZON_ANCHOR_YEARS = 25.0
+HORIZON_PRIOR_SIGMA = 0.50
+HORIZON_PRIOR_YEARS = 1.0 / (HORIZON_PRIOR_SIGMA ** 2)   # 4.0
+
+# 5-block sub-window consistency thresholds (v4.4 §3.2 anti-fluke gate):
+SUBWINDOW_BLOCKS = 5
+SUBWINDOW_MIN_POS_SILVER = 3
+SUBWINDOW_MAX_SHARE_SILVER = 0.60
+SUBWINDOW_MIN_POS_PLATINUM = 4
+SUBWINDOW_MAX_SHARE_PLATINUM = 0.50
+
+# Multi-horizon deck bucket axis (v4.4 §5.2):
+DECK_HORIZON_MIXED = "mixed"
+DECK_HORIZONS = ("mixed", "5y", "10y", "15y", "25y")
+DECK_HORIZON_YEARS = {"5y": 5, "10y": 10, "15y": 15, "25y": 25}
 
 # S5 registry-depth validation (v3 §8.1-§8.4, design doc §2 S5 / §3.2):
 # automatic on every S0-S4 survivor, NEVER opt-in, thresholds at full strength.
@@ -187,11 +235,63 @@ S5_VARIANT_GRID_LEAD_LAG = (
 )
 
 
+def is_horizon_scope(scope_id: str) -> bool:
+    """True when `scope_id` is one of the v4.4 canonical multi-horizon scopes."""
+    return scope_id in HORIZON_YEARS
+
+
+def horizon_years(scope_id: str) -> int | None:
+    """Return the integer horizon in years (5, 10, 15, 25) for a canonical
+    v4.4 horizon scope, or None for non-horizon scopes."""
+    return HORIZON_YEARS.get(scope_id)
+
+
+def horizon_scope_for_years(years: int) -> str:
+    """Map an integer horizon (5, 10, 15, 25) to its canonical v4.4 scope_id."""
+    y = int(years)
+    if y not in HORIZON_SCOPE_FOR_YEARS:
+        raise ValueError(
+            f"unsupported horizon years {years!r}; expected one of "
+            f"{sorted(HORIZON_SCOPE_FOR_YEARS)}"
+        )
+    return HORIZON_SCOPE_FOR_YEARS[y]
+
+
+def horizon_cscv_s(scope_id: str) -> int:
+    """Pre-registered CSCV block count S for `scope_id`."""
+    y = horizon_years(scope_id)
+    if y is not None:
+        return HORIZON_CSCV_S[y]
+    return S5_CSCV_S
+
+
+def horizon_t_hurdle(base_t: float, scope_id: str) -> float:
+    """Exact Bayesian credibility-scaled |t_net| hurdle for `scope_id` (v4.4 §3.1).
+
+    Under prior theta ~ N(0, sigma_0^2) (sigma_0 = 0.50 -> Y0 = 4.0y) and
+    sampling likelihood SR_hat | theta ~ N(theta, 1/Y), equating posterior
+    certainty P(theta > 0 | data) to the 25Y anchor bar `base_t` gives:
+
+        t_hurdle(B, Y) = B * sqrt((1 + Y0 / Y) / (1 + Y0 / Y_anchor))
+
+    For base_t = 3.0 (Silver/Gold): 5Y -> 3.737, 10Y -> 3.296, 15Y -> 3.135, 25Y -> 3.000.
+    For base_t = 4.0 (Platinum):    5Y -> 4.983, 10Y -> 4.394, 15Y -> 4.180, 25Y -> 4.000.
+    Constant and strictly N-independent (never depends on stratum N).
+    """
+    y = horizon_years(scope_id)
+    if y is None:
+        return float(base_t)
+    num = 1.0 + HORIZON_PRIOR_YEARS / float(y)
+    den = 1.0 + HORIZON_PRIOR_YEARS / HORIZON_ANCHOR_YEARS
+    return float(base_t) * math.sqrt(num / den)
+
+
 def tau_cal(scope_id: str) -> float:
-    """Scope-matched t hurdle for S4: tau_cal ~ 3.5 for a 5-yr scope,
-    3.0 at full depth (design doc §3.2 table). Research-grade 5y scopes
-    (``research_*``) share the 5y hurdle but are never production scopes.
-    Synthetic onboarding scopes share their mirror horizon hurdle."""
+    """Scope-matched t hurdle for S4/S6: exact Bayesian credibility-scaled
+    hurdle for v4.4 canonical horizon scopes (5Y=3.737, 10Y=3.296, 15Y=3.135,
+    25Y=3.000); legacy 3.5 for free_5y_top1k/synthetic_5y/research_*; 3.0 at full depth."""
+    if is_horizon_scope(scope_id):
+        return horizon_t_hurdle(S4_T_NET_FULL, scope_id)
     if (
         scope_id in ("free_5y_top1k", "synthetic_5y")
         or scope_id.startswith("research_")

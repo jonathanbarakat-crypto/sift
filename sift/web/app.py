@@ -87,6 +87,7 @@ from sift.web.mining import (
     ALLOWED_FORMATIONS,
     ALLOWED_OPEN_Z,
     ALLOWED_SCOPES,
+    DEFAULT_SCOPE,
     LEAD_LAG_ALLOWED_FORMATIONS,
     LEAD_LAG_ALLOWED_LAGS,
     LEAD_LAG_ALLOWED_OPEN_Z,
@@ -529,9 +530,17 @@ def _user_dict(user: BetaUser) -> dict[str, Any]:
 def _card_summary(card, vault_state: str | None) -> dict[str, Any]:
     return {
         "card_id": card.card_id,
+        "connection_key": card.connection_key,
         "trial_id": card.trial_id,
         "family": card.family,
         "scope_id": card.scope_id,
+        "horizon_years": card.horizon_years,
+        "history_status": card.history_status,
+        "available_horizons": (
+            list(card.available_horizons)
+            if card.available_horizons is not None
+            else None
+        ),
         "survivor_class": card.survivor_class,
         "kind": card.kind,
         "ghost_no": card.ghost_no if (card.ghost_no or 0) > 0 else None,
@@ -906,6 +915,17 @@ def create_app(
             },
             "universe": runtime.catalog.universe_summary(),
             "allowed_scopes": list(ALLOWED_SCOPES),
+            "horizons": [
+                {
+                    "scope_id": sid,
+                    "years": cfg.HORIZON_YEARS[sid],
+                    "label": f"{cfg.HORIZON_YEARS[sid]}Y",
+                    "bars": cfg.SCOPE_T[sid],
+                    "t_silver_gold": round(cfg.horizon_t_hurdle(cfg.S4_T_NET_FULL, sid), 3),
+                    "t_platinum": round(cfg.horizon_t_hurdle(4.0, sid), 3),
+                }
+                for sid in ALLOWED_SCOPES
+            ],
             "allowed_formations": list(ALLOWED_FORMATIONS),
             "allowed_open_z": list(ALLOWED_OPEN_Z),
             "allowed_close_z": list(ALLOWED_CLOSE_Z),
@@ -982,7 +1002,7 @@ def create_app(
                 example=raw_example,
                 slot_a=raw_slot_a,
                 slot_b=raw_slot_b,
-                scope_id=str(body.get("scope_id", "free_5y_top1k")),
+                scope_id=str(body.get("scope_id", DEFAULT_SCOPE)),
                 formation=None if raw_form is None else int(raw_form),
                 open_z=None if raw_open_z is None else float(raw_open_z),
                 close_z=None if raw_close_z is None else float(raw_close_z),

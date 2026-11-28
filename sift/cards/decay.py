@@ -171,10 +171,16 @@ def default_re_evaluator(card: Card, ledger: Ledger) -> str:
     s2 = ledger.stage(card.trial_id, "s2")
     s4 = ledger.stage(card.trial_id, "s4")
     s5 = ledger.stage(card.trial_id, "s5")
+    s4_detail = ledger.stage_detail(card.trial_id, "s4")
     return tier_from_stats(
         dsr=None,                       # NOT a tier input (#170) — raw stats only
         t_net_full=s5["statistic"], p_perm=s2["p_value"],
         s4_pass=s4["status"] == "pass", s5_pass=s5["status"] == "pass",
+        scope_id=card.scope_id,
+        t_net=s4_detail.get("t_net"),
+        pbo=s4_detail.get("pbo"),
+        consistency_silver_ok=s4_detail.get("consistency_silver_ok"),
+        consistency_platinum_ok=s4_detail.get("consistency_platinum_ok"),
     )
 
 

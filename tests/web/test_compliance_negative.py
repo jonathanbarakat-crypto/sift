@@ -155,17 +155,17 @@ def test_zero_ticker_price_banned_phrase_or_pii_leak_across_all_endpoints(tmp_pa
             {
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
             {
                 "slot_a": {"kind": "symbol", "value": "JPM"},
                 "slot_b": {"kind": "random", "subspace": "all"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
             {
                 "slot_a": {"kind": "random", "subspace": "all"},
                 "slot_b": {"kind": "random", "subspace": "all"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         ]
         minted_card_ids = []

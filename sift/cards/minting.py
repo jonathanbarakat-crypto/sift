@@ -26,8 +26,26 @@ from __future__ import annotations
 
 from sift import flags
 from sift.cards import CardRegistry
+from sift.gauntlet import config as gcfg
 from sift.gauntlet import stats as gstats
 from sift.registry import Ledger
+
+_HORIZON_STRIP_KEYS = frozenset({"scope", "scope_id", "holdout_bars", "s2_B"})
+
+
+def _connection_identity(family: str, trial_params: dict) -> dict:
+    """Build the canonical cross-horizon identity dict for a trial (v4.4 §4.2):
+    family + entity/strategy params minus horizon/sampling keys (`scope`,
+    `scope_id`, `holdout_bars`, `s2_B`). Undirected pair lists are sorted so
+    `[A, B]` and `[B, A]` produce the identical opaque `connection_key`."""
+    core = {
+        k: v for k, v in trial_params.items()
+        if k not in _HORIZON_STRIP_KEYS
+    }
+    if family == "pairs" and isinstance(core.get("pair"), list):
+        core["pair"] = sorted(str(x) for x in core["pair"])
+    core["family"] = family
+    return core
 
 
 class CardMinter:
@@ -39,18 +57,12 @@ class CardMinter:
 
     def maybe_mint(self, trial_id: str, owner_handle: str,
                    verdict: str, survivor_class: str,
-                   holdout_baseline: dict | None = None) -> str | None:
-        """Mint on ANY survivor (v4.2: every S0-S2 passer mints at bronze+)
+                   holdout_baseline: dict | None = None,
+                   horizon_provenance: dict | None = None) -> str | None:
+        """Mint on ANY survivor (v4.2/v4.4: every S0-S2 passer mints at bronze+)
         if the flag is on. Returns the public card id (read-back verified)
         or None. Killed trials (verdict='killed' / survivor_class='none')
-        mint nothing.
-
-        soundness #10: `holdout_baseline` (the frozen-holdout live-baseline:
-        t_net / sr_ann / holdout_bars, plus holdout_start_bar) is persisted
-        on the card row and recorded as an append-only `card_mint_baseline`
-        ledger event. None when the run had no holdout (holdout_bars=0) —
-        the card then carries NULL baseline fields, never a fabricated one.
-        """
+        mint nothing."""
         if not flags.cards_v4_1_enabled(owner_handle):
             return None
         if verdict != "survivor" or survivor_class == "none":
@@ -60,33 +72,15 @@ class CardMinter:
         s3 = self.ledger.stage(trial_id, "s3")
         s4 = self.ledger.stage(trial_id, "s4")
         s5 = self.ledger.stage(trial_id, "s5")
-        # v4.2: the S4 score bar from the recorded s4 stage row detail is not
-        # persisted in the stage table (detail is in the verdict dict), so
-        # recompute the bar from the recorded s4 statistic/threshold plus the
-        # trial's scope: status pass == the bar was met at mint.
+        s4_detail = self.ledger.stage_detail(trial_id, "s4")
         s4_pass = s4["status"] == "pass"
         s5_pass = s5["status"] == "pass"
-        # full-depth t_net is the s5 statistic when S5 ran; otherwise fall
-        # back to the scope S4 t_net is not stored on the row — use None so
-        # tier_from_stats never inflates on a missing component.
         t_net_full = s5["statistic"] if s5["status"] in ("pass", "fail") else None
-        # v4.2 §3 (#170): the S3 row carries the mint-time admission evidence
-        # (DSR, SR*, N at mint-time stratum) — recorded as CONTEXT on the
-        # card ("admission evidence at mint-time N"), never re-deflated by a
-        # current N. The tier itself comes from the raw stats only.
-        # sift #59: sr_star recomputed here is CONTEXT ONLY; the admission
-        # benchmark used at mint time was the A.3 independent n_eff (recorded
-        # on the s3 row), not this raw-n_stratum recomputation.
         n_stratum = s3["n_stratum"]
         n_eff = s3["n_eff"] if "n_eff" in s3.keys() else None
         rho_bar = s3["rho_bar"] if "rho_bar" in s3.keys() else None
         epoch = s3["epoch"] if "epoch" in s3.keys() else None
         sr_star = None
-        # sr_star is recorded on the s3 stage DETAIL, not a column; recompute
-        # it from the recorded dsr inputs when the stratum row is available,
-        # else read the ledger's stratum stats at mint scope (context only).
-        # Prefer the recorded A.3 n_eff so the context sr_star matches the
-        # mint-time admission bar (sift #59).
         n_for_star = int(n_eff) if n_eff else (n_stratum or 0)
         if n_for_star:
             _, v_stratum = self.ledger.stratum_stats(
@@ -95,6 +89,25 @@ class CardMinter:
             if v_stratum and v_stratum > 0:
                 sr_star = gstats.expected_max_sharpe(max(int(n_for_star), 1),
                                                      float(v_stratum))
+        # v4.4 §4.2: opaque HMAC connection_key linking cards of the same
+        # underlying connection across 5Y/10Y/15Y/25Y (zero tickers persisted).
+        trial_params = self.ledger._trial_params_internal(trial_id)
+        conn_key = self.cards.connection_key_for(
+            _connection_identity(trial.family, trial_params)
+        )
+        prov = horizon_provenance or {}
+        h_years = prov.get("horizon_years", gcfg.horizon_years(trial.scope_id))
+        avail = prov.get("available_horizons")
+        h_status = prov.get("history_status")
+        if h_status is None and h_years is not None:
+            if h_years == 25:
+                h_status = "full_depth"
+            elif avail is not None:
+                h_status = (
+                    "deeper_available"
+                    if any(int(h) > int(h_years) for h in avail)
+                    else "listing_limited"
+                )
         card = self.cards.mint(
             trial_id=trial_id,
             family=trial.family,
@@ -116,6 +129,14 @@ class CardMinter:
             baseline_t_net=(holdout_baseline or {}).get("t_net"),
             baseline_sr_ann=(holdout_baseline or {}).get("sr_ann"),
             baseline_holdout_bars=(holdout_baseline or {}).get("holdout_bars"),
+            connection_key=conn_key,
+            horizon_years=h_years,
+            history_status=h_status,
+            available_horizons=avail,
+            t_net=s4_detail.get("t_net"),
+            pbo=s4_detail.get("pbo"),
+            consistency_silver_ok=s4_detail.get("consistency_silver_ok"),
+            consistency_platinum_ok=s4_detail.get("consistency_platinum_ok"),
         )
         # read-back: confirm the card is retrievable before claiming success
         rb = self.cards.get_card(card.card_id)

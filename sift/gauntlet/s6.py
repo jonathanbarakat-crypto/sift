@@ -413,6 +413,7 @@ def deck_gauntlet(
     net_returns: np.ndarray,
     *,
     scope_id: str,
+    effective_scope_id: str | None = None,
     p_perm: float | None = None,
     n_stratum: int = 1,
     v_stratum: float = 0.0,
@@ -456,8 +457,9 @@ def deck_gauntlet(
     skew, kurt = stats.skew_kurt(r) if T >= 4 else (0.0, 3.0)
     sr_bar = sr_ann / math.sqrt(bars_per_year) if T >= 2 else 0.0
     min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05) if sr_bar > 0 else math.inf
-    tau = cfg.tau_cal(scope_id)
-    T_scope = cfg.scope_T(scope_id)
+    eval_scope = effective_scope_id or scope_id
+    tau = cfg.tau_cal(eval_scope)
+    T_scope = cfg.scope_T(eval_scope)
 
     # DSR with the deck-stratum denominator: N = raw registered deck trials
     # (kills included); the candidate's own stats feed V like S3/S5.

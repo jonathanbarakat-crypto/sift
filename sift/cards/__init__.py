@@ -64,6 +64,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from sift import db
+from sift.gauntlet import config as gcfg
 
 CARD_KINDS = ("regular", "ghost")
 # v4.2 §3 (owner decision 2026-11-18, hermes-tasks #170): index = strength;
@@ -110,6 +111,11 @@ CREATE TABLE IF NOT EXISTS card (
     baseline_t_net        REAL,                   -- frozen-holdout full-window t_net
     baseline_sr_ann       REAL,                   -- frozen-holdout annualized Sharpe
     baseline_holdout_bars INTEGER,                -- holdout length in bars at mint
+    -- v4.4 multi-horizon identity & provenance (cards-decks-amendment-v4.4.md):
+    connection_key          TEXT,                 -- opaque HMAC-SHA256 across horizons (no tickers)
+    horizon_years           INTEGER,              -- 5 | 10 | 15 | 25 for canonical horizon scopes
+    history_status          TEXT,                 -- full_depth | listing_limited | deeper_available
+    available_horizons_json TEXT,                 -- JSON list of supported horizons e.g. [5,10,15,25]
     UNIQUE (spec_hash, kind, ghost_no)
 );
 CREATE INDEX IF NOT EXISTS idx_card_spec ON card(spec_hash);
@@ -189,32 +195,59 @@ class Card:
     baseline_t_net: float | None = None
     baseline_sr_ann: float | None = None
     baseline_holdout_bars: int | None = None
+    # v4.4 multi-horizon identity & provenance (opaque HMAC connection_key,
+    # zero tickers; horizon_years in {5,10,15,25}; history_status).
+    connection_key: str | None = None
+    horizon_years: int | None = None
+    history_status: str | None = None
+    available_horizons: tuple[int, ...] | None = None
 
 
 def tier_from_stats(dsr: float | None, t_net_full: float | None,
                     p_perm: float | None, *, s4_pass: bool = False,
-                    s5_pass: bool = False) -> str:
-    """v4.2 §3 (owner decision 2026-11-18): tier from RAW, N-INDEPENDENT,
-    pre-registered, ledger-recorded stats ONLY. `dsr` is accepted for
-    signature compatibility but is NO LONGER an input to the tier — DSR is
-    deflated by the stratum N (all trials in scope), so using it here made a
-    card's label drift when OTHER users mined more. DSR's only remaining
-    role is the MINT-TIME ADMISSION GATE (see sift.gauntlet.v42
-    .mint_admission_gate and CardRegistry.mint), enforced separately.
+                    s5_pass: bool = False,
+                    scope_id: str | None = None,
+                    t_net: float | None = None,
+                    pbo: float | None = None,
+                    consistency_silver_ok: bool | None = None,
+                    consistency_platinum_ok: bool | None = None) -> str:
+    """v4.2/v4.4 §3: tier from RAW, N-INDEPENDENT, pre-registered,
+    ledger-recorded stats ONLY. `dsr` is accepted for signature compatibility
+    but is NEVER an input to the tier (DSR is the mint-time admission gate
+    only, enforced separately in CardRegistry.mint).
 
-    Bars (raw stats only; identical numeric thresholds where they map 1:1
-    to the pre-#170 pull/31 bars):
-    - platinum: s4_pass AND s5_pass AND full-depth |t_net| >= 4.0 AND
-      p_perm <= 0.01   (the pull/31 gold bar minus DSR, plus S5 pass)
-    - gold:     s4_pass AND p_perm <= 0.01 AND full-depth |t_net| >= 3.0
-      (the S4 evidence bar plus the full-depth line)
-    - silver:   full-depth |t_net| >= 3.0 AND p_perm <= 0.05
-    - bronze:   S0-S2 pass (the minimum card tier) — anything below silver
+    v4.4 canonical multi-horizon scopes (`horizon_{5,10,15,25}y_top1k`):
+    All four tiers are achievable at every horizon using the exact Bayesian
+    credibility-scaled |t_net| hurdles (`gcfg.horizon_t_hurdle`), in-horizon
+    CSCV PBO <= 0.5, and 5-block sub-window consistency:
+    - platinum: s4_pass AND pbo <= 0.5 AND consistency_platinum_ok AND
+                |t_net| >= horizon_t_hurdle(4.0, scope_id) AND p_perm <= 0.01
+    - gold:     s4_pass AND pbo <= 0.5 AND consistency_silver_ok AND
+                |t_net| >= horizon_t_hurdle(3.0, scope_id) AND p_perm <= 0.01
+    - silver:   s4_pass AND pbo <= 0.5 AND consistency_silver_ok AND
+                |t_net| >= horizon_t_hurdle(3.0, scope_id) AND p_perm <= 0.05
+    - bronze:   S0-S2 pass (anything below silver).
 
-    Missing stats never inflate: a None component fails its check.
-    `dsr` is deliberately UNUSED in the decision — a different N changes
-    DSR but never the tier.
+    Legacy / non-horizon scopes preserve v4.2 full-depth bars verbatim.
+    Missing stats never inflate: any None component fails closed.
     """
+    if scope_id is not None and gcfg.is_horizon_scope(scope_id):
+        t_val = t_net if t_net is not None else t_net_full
+        if (t_val is None or p_perm is None or pbo is None
+                or not s4_pass or pbo > gcfg.S4_PBO_MAX
+                or not consistency_silver_ok):
+            return "bronze"
+        tau_sg = gcfg.horizon_t_hurdle(gcfg.S4_T_NET_FULL, scope_id)
+        tau_plat = gcfg.horizon_t_hurdle(4.0, scope_id)
+        if (abs(t_val) >= tau_plat and p_perm <= 0.01
+                and bool(consistency_platinum_ok)):
+            return "platinum"
+        if abs(t_val) >= tau_sg and p_perm <= 0.01:
+            return "gold"
+        if abs(t_val) >= tau_sg and p_perm <= 0.05:
+            return "silver"
+        return "bronze"
+
     if t_net_full is None or p_perm is None:
         return "bronze"
     if (s4_pass and s5_pass and abs(t_net_full) >= 4.0
@@ -284,9 +317,16 @@ class CardRegistry:
         # (additive, idempotent — same pattern as minted_bar above)
         for col, decl in (("baseline_t_net", "REAL"),
                           ("baseline_sr_ann", "REAL"),
-                          ("baseline_holdout_bars", "INTEGER")):
+                          ("baseline_holdout_bars", "INTEGER"),
+                          ("connection_key", "TEXT"),
+                          ("horizon_years", "INTEGER"),
+                          ("history_status", "TEXT"),
+                          ("available_horizons_json", "TEXT")):
             if col not in cols:
                 self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
+        self.con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_card_conn_key ON card(connection_key)"
+        )
         db.maybe_commit(self.con)
         self._secret = secret if secret is not None else _default_secret()
 
@@ -308,6 +348,18 @@ class CardRegistry:
         mac = hmac.new(self._secret, canonical_spec_json(spec).encode(), hashlib.sha256)
         return "card-" + mac.hexdigest()
 
+    def connection_key_for(self, connection_identity: dict) -> str:
+        """Opaque cross-horizon connection key (v4.4 §4.2):
+        HMAC-SHA256(secret, canonical_identity) excluding scope/horizon.
+        Links cards of the same underlying connection across 5Y/10Y/15Y/25Y
+        for deck deduplication and vault grouping without ever exposing tickers."""
+        mac = hmac.new(
+            self._secret,
+            canonical_spec_json(connection_identity).encode(),
+            hashlib.sha256,
+        )
+        return "conn-" + mac.hexdigest()
+
     # -- minting --------------------------------------------------------------
 
     def mint(self, *, trial_id: str, family: str, scope_id: str,
@@ -324,7 +376,15 @@ class CardRegistry:
              epoch: int | None = None,
              baseline_t_net: float | None = None,
              baseline_sr_ann: float | None = None,
-             baseline_holdout_bars: int | None = None) -> Card:
+             baseline_holdout_bars: int | None = None,
+             connection_key: str | None = None,
+             horizon_years: int | None = None,
+             history_status: str | None = None,
+             available_horizons: list[int] | tuple[int, ...] | None = None,
+             t_net: float | None = None,
+             pbo: float | None = None,
+             consistency_silver_ok: bool | None = None,
+             consistency_platinum_ok: bool | None = None) -> Card:
         """Mint a card for a gauntlet survivor. v4.2 §2-§3 (owner decision
         2026-11-18):
 
@@ -376,10 +436,26 @@ class CardRegistry:
         # not passed into the decision); the mint-time DSR admission gate is
         # enforced separately and caps a sub-gate candidate at bronze.
         from sift.gauntlet.v42 import mint_admission_gate
-        tier = tier_from_stats(dsr, t_net_full, p_perm,
-                               s4_pass=s4_pass, s5_pass=s5_pass)
+        tier = tier_from_stats(
+            dsr, t_net_full, p_perm,
+            s4_pass=s4_pass, s5_pass=s5_pass,
+            scope_id=scope_id, t_net=t_net, pbo=pbo,
+            consistency_silver_ok=consistency_silver_ok,
+            consistency_platinum_ok=consistency_platinum_ok,
+        )
         if not mint_admission_gate(dsr):
             tier = "bronze"   # DSR < 0.95 at mint-time N -> max bronze
+
+        h_years = (
+            int(horizon_years)
+            if horizon_years is not None
+            else gcfg.horizon_years(scope_id)
+        )
+        avail_json = (
+            json.dumps(sorted(int(x) for x in available_horizons), separators=(",", ":"))
+            if available_horizons is not None
+            else None
+        )
 
         existing = self.con.execute(
             "SELECT card_id FROM card WHERE spec_hash=? AND kind='regular'", (sh,)
@@ -393,13 +469,16 @@ class CardRegistry:
                 " tier_updated_at, minted_bar, owner_handle, minted_at,"
                 " mint_dsr, mint_sr_star, mint_n_stratum, mint_n_eff,"
                 " mint_rho_bar, mint_epoch,"
-                " baseline_t_net, baseline_sr_ann, baseline_holdout_bars)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " baseline_t_net, baseline_sr_ann, baseline_holdout_bars,"
+                " connection_key, horizon_years, history_status,"
+                " available_horizons_json)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (card_id + f":g{no}", canonical_spec_json(spec), sh, trial_id,
                  family, scope_id, survivor_class, "ghost", no, tier,
                  now, int(minted_bar), owner_handle, now,
                  dsr, sr_star, n_stratum, n_eff, rho_bar, epoch,
-                 baseline_t_net, baseline_sr_ann, baseline_holdout_bars),
+                 baseline_t_net, baseline_sr_ann, baseline_holdout_bars,
+                 connection_key, h_years, history_status, avail_json),
             )
             db.maybe_commit(self.con)
             return self.get_card(card_id + f":g{no}")   # read-back
@@ -410,13 +489,16 @@ class CardRegistry:
             " tier_updated_at, minted_bar, owner_handle, minted_at,"
             " mint_dsr, mint_sr_star, mint_n_stratum, mint_n_eff,"
             " mint_rho_bar, mint_epoch,"
-            " baseline_t_net, baseline_sr_ann, baseline_holdout_bars)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " baseline_t_net, baseline_sr_ann, baseline_holdout_bars,"
+            " connection_key, horizon_years, history_status,"
+            " available_horizons_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (card_id, canonical_spec_json(spec), sh, trial_id,
              family, scope_id, survivor_class, "regular", None, tier,
              now, int(minted_bar), owner_handle, now,
              dsr, sr_star, n_stratum, n_eff, rho_bar, epoch,
-             baseline_t_net, baseline_sr_ann, baseline_holdout_bars),
+             baseline_t_net, baseline_sr_ann, baseline_holdout_bars,
+             connection_key, h_years, history_status, avail_json),
         )
         db.maybe_commit(self.con)
         return self.get_card(card_id)                    # read-back
@@ -466,8 +548,36 @@ class CardRegistry:
         ).fetchall()
         return [self._to_card(r) for r in rows]
 
+    def cards_for_connection(
+        self, connection_key: str, owner_handle: str | None = None
+    ) -> list[Card]:
+        """All cards sharing `connection_key` across horizons (v4.4 §4.2)."""
+        if owner_handle is not None:
+            rows = self.con.execute(
+                "SELECT * FROM card WHERE connection_key=? AND owner_handle=?"
+                " ORDER BY horizon_years ASC, minted_at ASC, card_id ASC",
+                (connection_key, owner_handle),
+            ).fetchall()
+        else:
+            rows = self.con.execute(
+                "SELECT * FROM card WHERE connection_key=?"
+                " ORDER BY horizon_years ASC, minted_at ASC, card_id ASC",
+                (connection_key,),
+            ).fetchall()
+        return [self._to_card(r) for r in rows]
+
     def _to_card(self, row: sqlite3.Row) -> Card:
         keys = row.keys()
+        avail_raw = (
+            row["available_horizons_json"]
+            if "available_horizons_json" in keys
+            else None
+        )
+        avail = (
+            tuple(int(x) for x in json.loads(avail_raw))
+            if avail_raw
+            else None
+        )
         return Card(
             card_id=row["card_id"], spec_hash=row["spec_hash"],
             trial_id=row["trial_id"], family=row["family"], scope_id=row["scope_id"],
@@ -486,6 +596,10 @@ class CardRegistry:
             baseline_sr_ann=row["baseline_sr_ann"] if "baseline_sr_ann" in keys else None,
             baseline_holdout_bars=(row["baseline_holdout_bars"]
                                    if "baseline_holdout_bars" in keys else None),
+            connection_key=row["connection_key"] if "connection_key" in keys else None,
+            horizon_years=row["horizon_years"] if "horizon_years" in keys else None,
+            history_status=row["history_status"] if "history_status" in keys else None,
+            available_horizons=avail,
         )
 
     # -- decay + non-transferability ------------------------------------------

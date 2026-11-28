@@ -240,6 +240,28 @@
     });
   }
 
+  var HORIZON_LABELS = {
+    horizon_5y_top1k: "5Y (1,260 bars · |t|≥3.74)",
+    horizon_10y_top1k: "10Y (2,520 bars · |t|≥3.30)",
+    horizon_15y_top1k: "15Y (3,780 bars · |t|≥3.13)",
+    horizon_25y_top1k: "25Y (6,300 bars · |t|≥3.00)"
+  };
+
+  function fillScopeSelect(el, scopes, availYears, defVal) {
+    clearEl(el);
+    var availSet = Array.isArray(availYears) ? availYears : null;
+    scopes.forEach(function (sid) {
+      var label = HORIZON_LABELS[sid] || String(sid);
+      var m = /^horizon_(\d+)y_/.exec(String(sid));
+      var yrs = m ? parseInt(m[1], 10) : null;
+      var supported = !availSet || yrs === null || availSet.indexOf(yrs) !== -1;
+      var opt = mk("option", { value: String(sid) }, supported ? label : (label + " — unavailable"));
+      if (!supported) opt.disabled = true;
+      if (String(sid) === String(defVal) && supported) opt.selected = true;
+      el.appendChild(opt);
+    });
+  }
+
   function populateSlotSelect(selectEl) {
     var prev = selectEl.value;
     clearEl(selectEl);
@@ -316,7 +338,7 @@
       pill.className = "pill warn";
       pill.textContent = "Synthetic onboarding mode";
       meta.textContent = "PIT warehouse not mounted";
-      summary.textContent = "Use the guided synthetic example below to walk through S0–S4 and automatic S5 validation.";
+      summary.textContent = "Use the guided synthetic example below to walk through S0–S4 horizon-calibrated validation.";
       $("run-gauntlet-btn").disabled = true;
       return;
     }
@@ -329,8 +351,8 @@
       pill.textContent = "Direct Hypothesis (A " + arrow + " B)";
       meta.textContent = isLL ? "Directed: Leader A → Follower B" : "Subspace: 1 exact hypothesis";
       summary.textContent = isLL
-        ? "Tests your directed Leader → Follower hypothesis with cross-sectional demeaning, AR(1) pre-whitening, and HAC standard errors. S5 full-depth check runs automatically."
-        : "Tests your exact two-stock hypothesis directly on PIT history. S5 full-depth check runs automatically.";
+        ? "Tests your directed Leader → Follower hypothesis with cross-sectional demeaning, AR(1) pre-whitening, HAC standard errors, in-horizon PBO, and 5-block consistency."
+        : "Tests your exact two-stock hypothesis directly on PIT history across the selected horizon with in-horizon PBO and 5-block consistency.";
     } else if (sa.kind === "symbol" || sb.kind === "symbol") {
       var subId = sa.kind === "random" ? sa.subspace : sb.subspace;
       var subInfo = subspaceById(subId);
@@ -348,7 +370,7 @@
         : "Anchored Search (A ↔ ?)";
       pill.textContent = anchorLbl;
       meta.textContent = "Anchor locked · " + (subInfo ? subInfo.label : subId) + " (" + partnerDesc + ")";
-      summary.textContent = "Locks your anchor and draws a partner uniformly via PCG64 with zero hidden pre-screening. S5 full-depth check runs automatically.";
+      summary.textContent = "Locks your anchor and draws a partner uniformly via PCG64 with zero hidden pre-screening.";
     } else {
       var infoA = subspaceById(sa.subspace);
       var infoB = subspaceById(sb.subspace);
@@ -371,7 +393,7 @@
       pill.className = "pill warn";
       pill.textContent = "Uniform Random (? " + arrow + " ?)";
       meta.textContent = "Zero pre-screen · ~" + pairEstimate + (isLL ? " directed pairs" : " eligible pairs");
-      summary.textContent = "Draws uniformly via PCG64 across your chosen PIT subspace with zero data-peeking pre-screen (low hit rate on pure noise is expected). S5 full-depth check runs automatically.";
+      summary.textContent = "Draws uniformly via PCG64 across your chosen PIT subspace with zero data-peeking pre-screen (low hit rate on pure noise is expected).";
     }
   }
 
@@ -379,7 +401,9 @@
     api("/api/mining/catalog").then(function (r) {
       if (!r.ok || !r.data) return;
       state.catalog = r.data.candidates || [];
+      state.allowedScopes = r.data.allowed_scopes || ["horizon_5y_top1k"];
       state.subspaces = r.data.subspaces || [];
+      state.subspacesByHorizon = r.data.subspaces_by_horizon || null;
       state.warehouseReady = !!r.data.warehouse_ready;
       state.familyConfigs = {
         pairs: {
@@ -410,9 +434,12 @@
         }
       }
 
+      fillScopeSelect($("scope-select"), state.allowedScopes, null, state.allowedScopes[0] || "horizon_5y_top1k");
+      if (state.subspacesByHorizon && $("scope-select") && state.subspacesByHorizon[$("scope-select").value]) {
+        state.subspaces = state.subspacesByHorizon[$("scope-select").value];
+      }
       populateSlotSelect($("slot-a-mode"));
       populateSlotSelect($("slot-b-mode"));
-      fillSelect($("scope-select"), r.data.allowed_scopes || ["free_5y_top1k"], "free_5y_top1k");
 
       var hasExample = state.catalog.some(function (c) { return c.synthetic_example; });
       $("run-example-btn").classList.toggle("hidden", !hasExample);
@@ -640,11 +667,12 @@
     var payload;
 
     if (isExample) {
+      var exScope = $("scope-select").value || "horizon_5y_top1k";
       if (isLL) {
         payload = {
           family: "lead_lag",
           example: true,
-          scope_id: "free_5y_top1k",
+          scope_id: exScope,
           lag_bars: 1,
           formation: 120,
           open_z: 1.5
@@ -653,7 +681,7 @@
         payload = {
           family: "pairs",
           example: true,
-          scope_id: "free_5y_top1k",
+          scope_id: exScope,
           formation: 60,
           open_z: 2.0,
           close_z: 0.5
@@ -830,6 +858,7 @@
     left.appendChild(mk("div", { className: "mono" }, title));
     left.appendChild(mk("div", { className: "fine-print mono", style: "margin:2px 0 0" }, c.trial_id + " · " + c.survivor_class));
     var right = mk("div", { style: "display:flex;gap:6px;align-items:center;flex-wrap:wrap" });
+    if (c.horizon_years) right.appendChild(mk("span", { className: "tag" }, c.horizon_years + "Y"));
     right.appendChild(mk("span", { className: "tag " + tierTagClass(c.tier) }, c.tier));
     if (c.kind === "ghost") right.appendChild(mk("span", { className: "tag" }, "ghost #" + (c.ghost_no || "")));
     row.appendChild(left);
@@ -919,12 +948,19 @@
       var f = r.data.face;
       var card = mk("div", { className: "tcard t-" + (f.tier || "bronze") });
       var band = mk("div", { className: "band" });
-      band.appendChild(mk("span", {}, (f.tier || "bronze") + " card" + (f.ghost_no ? (" · ghost #" + f.ghost_no) : "")));
+      var hBadge = f.horizon_badge ? (" · " + f.horizon_badge) : "";
+      band.appendChild(mk("span", {}, (f.tier || "bronze") + " card" + hBadge + (f.ghost_no ? (" · ghost #" + f.ghost_no) : "")));
       band.appendChild(mk("span", { className: "mono", style: "font-size:0.75rem" }, f.survivor_class || ""));
       card.appendChild(band);
 
       var body = mk("div", { className: "body" });
-      body.appendChild(mk("div", { className: "mono fine-print", style: "margin:0 0 10px" }, f.card_id + " · " + f.family + " · " + f.scope_id));
+      body.appendChild(mk("div", { className: "mono fine-print", style: "margin:0 0 6px" }, f.card_id + " · " + f.family + " · " + f.scope_id));
+      if (f.history_status_label) {
+        var availTxt = (f.available_horizons && f.available_horizons.length)
+          ? (" · available: " + f.available_horizons.map(function (h) { return h + "Y"; }).join(" / "))
+          : "";
+        body.appendChild(mk("div", { className: "mono fine-print", style: "margin:0 0 10px" }, "Depth: " + f.history_status_label + availTxt));
+      }
       body.appendChild(mk("p", { className: "explainer" }, f.explainer || ""));
 
       // Magnitude gauge (band only by default, numeric |z| one click away)

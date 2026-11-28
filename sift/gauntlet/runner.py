@@ -328,6 +328,42 @@ class GauntletRunner:
                                        "conservative fallback under "
                                        "arbitrary dependence")})
 
+    def _compute_variant_pbo(
+        self,
+        window: np.ndarray,
+        *,
+        S: int,
+        seed: int,
+    ) -> tuple[float | None, int, str]:
+        """Compute CSCV PBO over the pre-registered `S5_VARIANT_GRID` on a
+        delist-safe price window (used both in-horizon for v4.4 S4 and in S5).
+        Trims leading max(formation) warmup rows before CSCV so Block 0 has
+        zero artificial warmup zeros. Returns `(pbo, n_configs, grid_digest)`;
+        `pbo` is None if the CSCV design is undefined (callers fail closed)."""
+        w = np.asarray(window, float)
+        grid = cfg.s5_variant_grid()
+        T_use = int(w.shape[0]) if w.ndim >= 1 else 0
+        if T_use < 2 or w.ndim != 2 or w.shape[1] < 2:
+            return None, len(grid), cfg.s5_variant_grid_digest()
+        max_form = max(int(v["formation"]) for v in grid)
+        cols = []
+        for v in grid:
+            wv = stats.walk_forward_returns(
+                w,
+                formation=int(v["formation"]), step=int(v["step"]),
+                open_z=float(v["open_z"]), close_z=float(v["close_z"]),
+            )
+            nv = wv["net"]
+            cols.append(nv[np.isfinite(nv)] if nv.size == T_use else
+                        np.full(T_use, np.nan))
+        R = np.full((T_use, len(cols)), np.nan)
+        for j, c in enumerate(cols):
+            k = min(T_use, c.size)
+            R[:k, j] = c[:k]
+        R_cscv = R[max_form:] if T_use > max_form else R[:0]
+        pbo = stats.cscv_pbo(R_cscv, S=int(S), seed=seed)
+        return pbo, len(grid), cfg.s5_variant_grid_digest()
+
     def run_s4(
         self,
         trial_id: str,
@@ -335,15 +371,15 @@ class GauntletRunner:
         scope_id: str,
         p_perm: float | None = None,
         *,
+        prices: np.ndarray | None = None,
+        seed: int | None = None,
         use_hac: bool = False,
         hac_lag: int | None = None,
     ) -> StageResult:
-        """S4 cost-aware walk-forward — v4.2 §2: a SCORED stage, not a kill.
-        The stage row records pass|fail against the pre-registered bar
-        (net SR > S4_NET_SR_MIN, |t_net| >= tau_cal(scope), MinTRL <= T or
-        MinTRL <= min(T_eff, T) when HAC is active) AND the full score in the
-        stage detail either way; in v4.2 the bar defines the gold/platinum evidence
-        tiers, not a kill line — S0-S2 passers survive S4 regardless.
+        """S4 cost-aware walk-forward — v4.2/v4.4: a SCORED stage, not a kill.
+        Records net SR, t_net, MinTRL, T (and on v4.4 canonical horizon scopes
+        `horizon_*`: in-horizon CSCV PBO over S5_VARIANT_GRID + 5-block
+        sub-window consistency) in `detail` (persisted via `detail_json`).
 
         UNITS (#1): the s4 stage row stores statistic=sr_ann (ANNUALIZED);
         it stays annualized because every reader of the column (minting tier
@@ -372,14 +408,7 @@ class GauntletRunner:
         sr_bar = sr_ann / np.sqrt(cfg.BARS_PER_YEAR)
         min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05)
         tau = cfg.tau_cal(scope_id)
-        sample_cap = t_eff if use_hac else float(T)
-        passed = (
-            (sr_ann > cfg.S4_NET_SR_MIN)
-            and (abs(t_net) >= tau)
-            and (min_trl <= sample_cap)
-        )
-        self._last_s4_returns = r
-        detail = {
+        detail: dict = {
             "t_net": t_net,
             "sr_ann": sr_ann,
             "min_trl": min_trl,
@@ -387,13 +416,36 @@ class GauntletRunner:
             "skew": skew,
             "kurt": kurt,
             "tau_cal": tau,
-            "s4_bar_met": bool(passed),
         }
         if use_hac:
             detail["t_eff"] = t_eff
             detail["t_eff_raw"] = t_eff_raw
             detail["hac_lag"] = hac_lag_used
             detail["use_hac"] = True
+        if cfg.is_horizon_scope(scope_id):
+            seed_use = self.seed if seed is None else seed
+            cscv_s = cfg.horizon_cscv_s(scope_id)
+            pbo, n_cfg, digest = (
+                self._compute_variant_pbo(prices, S=cscv_s, seed=seed_use)
+                if prices is not None
+                else (None, len(cfg.S5_VARIANT_GRID), cfg.s5_variant_grid_digest())
+            )
+            cons = stats.subwindow_consistency(r, n_blocks=cfg.SUBWINDOW_BLOCKS)
+            detail.update({
+                "horizon_years": cfg.horizon_years(scope_id),
+                "pbo": pbo,
+                "pbo_S": cscv_s,
+                "pbo_n_configs": n_cfg,
+                "pbo_grid_digest": digest,
+                "subwindow_n_blocks": cons["n_blocks"],
+                "subwindow_n_positive": cons["n_positive"],
+                "subwindow_max_share": cons["max_positive_share"],
+                "consistency_silver_ok": bool(cons["silver_ok"]),
+                "consistency_platinum_ok": bool(cons["platinum_ok"]),
+            })
+        passed = v42.s4_passed(detail, scope_id)
+        detail["s4_bar_met"] = bool(passed)
+        self._last_s4_returns = r
         return StageResult("s4", "pass" if passed else "fail",
                            statistic=sr_ann, threshold=tau,
                            p_value=p_perm,
@@ -452,44 +504,18 @@ class GauntletRunner:
         sr = sr[np.isfinite(sr)]
         s2 = stats.block_permutation_null(sr, statistic_fn, B=s2_B, seed=seed)
         p_perm = s2["p_perm"]
-        # S4 walk-forward at full depth runs ONLY on the leading pre-delist
-        # window (leading_valid_window) — never on a window that contains a
-        # post-delist row in any leg.
+        # S4 walk-forward at full depth runs ONLY on the contiguous pre-delist
+        # window from valid_window_slice (trims leading pre-listing NaNs while
+        # still strictly excluding post-delist rows).
         v_start, v_end = s5stats.valid_window_slice(mask)
         T_use = max(v_end - v_start, 0)
         window = prices[v_start:v_end] if T_use >= 2 else prices[:0]
         wf = stats.walk_forward_returns(window)
         net = wf["net"]
         net = net[np.isfinite(net)]
-        # PBO via CSCV (S=16) over the PRE-REGISTERED variant grid around
-        # the registered config (config.S5_VARIANT_GRID) — a genuine
-        # multi-configuration returns matrix. CSCV on a single config is
-        # meaningless, so the old hardcoded pbo=0.0 shortcut is gone
-        # (soundness #2). Each variant runs the same delist-safe contiguous
-        # window walk-forward with its own formation/open_z/close_z/step;
-        # the leading max(formation) warmup rows are trimmed before CSCV
-        # so Block 0 carries zero artificial formation-window zeros.
-        grid = cfg.s5_variant_grid()
-        max_form = max(int(v["formation"]) for v in grid)
-        cols = []
-        for v in grid:
-            wv = stats.walk_forward_returns(
-                window,
-                formation=int(v["formation"]), step=int(v["step"]),
-                open_z=float(v["open_z"]), close_z=float(v["close_z"]),
-            )
-            nv = wv["net"]
-            cols.append(nv[np.isfinite(nv)] if nv.size == T_use else
-                        np.full(T_use, np.nan))
-        # align columns on the window length (pad/truncate to T_use)
-        R = np.full((T_use, len(cols)), np.nan)
-        for j, c in enumerate(cols):
-            k = min(T_use, c.size)
-            R[:k, j] = c[:k]
-        R_cscv = R[max_form:] if T_use > max_form else R[:0]
-        pbo = stats.cscv_pbo(R_cscv, S=cfg.S5_CSCV_S, seed=seed)
-        pbo_n_configs = len(grid)
-        pbo_grid_digest = cfg.s5_variant_grid_digest()
+        pbo, pbo_n_configs, pbo_grid_digest = self._compute_variant_pbo(
+            window, S=cfg.S5_CSCV_S, seed=seed,
+        )
         # S3 at registry_depth with the stratum denominator from the ledger
         # (UNITS #1: sr_bar is per-bar; the ledger V is per-bar SR^2 —
         # stats.dsr guards the units at mint time). sift #59: the DSR
@@ -740,7 +766,7 @@ class GauntletRunner:
             p_value=res.p_value, n_stratum=res.n_stratum,
             v_stratum=res.v_stratum, dsr=res.dsr, q_bh=res.q_bh,
             seed=res.seed, n_eff=res.n_eff, rho_bar=res.rho_bar,
-            epoch=res.epoch,
+            epoch=res.epoch, detail=res.detail or None,
         )
 
     def run_gauntlet(
@@ -756,12 +782,13 @@ class GauntletRunner:
         perm_series: np.ndarray | None = None,
         perm_statistic_fn=None,
         prices: np.ndarray | None = None,
-        scope_id: str = "free_5y_top1k",
+        scope_id: str = "horizon_5y_top1k",
         s2_B: int = cfg.S2_B,
         full_prices: np.ndarray | None = None,
         full_spread_returns: np.ndarray | None = None,
         delist_idx: np.ndarray | None = None,
         holdout_baseline: dict | None = None,
+        horizon_provenance: dict | None = None,
         on_stage=None,
     ) -> dict:
         """Run S0-S4 in order, recording each stage row. Short-circuits on the
@@ -817,10 +844,11 @@ class GauntletRunner:
             return self._verdict(trial_id, results, killed_at="s2")
 
         # S4 first (its net returns feed S3's skew/kurt and stratum variance).
-        # v4.2 §2: S4 is SCORED, not a kill — a fail here does NOT short-circuit.
+        # v4.2/v4.4 §2: S4 is SCORED, not a kill — a fail here does NOT short-circuit.
         wf = stats.walk_forward_returns(prices)
         net = wf["net"]
-        s4 = self.run_s4(trial_id, net, scope_id, p_perm=s2.p_value)
+        s4 = self.run_s4(trial_id, net, scope_id, p_perm=s2.p_value,
+                         prices=prices, seed=self.seed)
         _record_and_emit(s4)
         self.ledger.update_var_stat(scope_id, family=fam)  # refresh N and V from ledger
         s4_bar_met = v42.s4_passed(s4.detail, scope_id)
@@ -831,29 +859,50 @@ class GauntletRunner:
         )
         _record_and_emit(s3)
         s3_pass = s3.status == "pass"
-        # v4.2 §2-§3: an S0-S2 passer that misses the S4 or S3 bar is NOT
+        s4_score_keys = ("sr_ann", "t_net", "min_trl", "T", "tau_cal",
+                         "s4_bar_met", "pbo", "subwindow_n_positive",
+                         "subwindow_n_blocks", "subwindow_max_share",
+                         "consistency_silver_ok", "consistency_platinum_ok")
+        s4_score_out = {k: s4.detail.get(k) for k in s4_score_keys
+                        if k in s4.detail}
+        # v4.2/v4.4 §2-§3: an S0-S2 passer that misses the S4 or S3 bar is NOT
         # killed — it is a survivor at the bronze evidence tier.
         if not s4_bar_met or not s3_pass:
             cls = v42.survivor_class_for(
                 s4_pass=s4_bar_met, s3_pass=s3_pass, s5_pass=None)
             self.ledger.decide(trial_id, "survivor", cls)
-            card_id = self._maybe_mint_card(trial_id, "survivor", cls,
-                                            holdout_baseline=holdout_baseline)
+            card_id = self._maybe_mint_card(
+                trial_id, "survivor", cls,
+                holdout_baseline=holdout_baseline,
+                horizon_provenance=horizon_provenance,
+            )
             return {"trial_id": trial_id, "verdict": "survivor",
                     "survivor_class": cls, "stages": results,
                     "killed_at": None, "card_id": card_id,
                     "holdout_baseline": holdout_baseline,
-                    "s4_score": {k: s4.detail.get(k) for k in
-                                 ("sr_ann", "t_net", "min_trl", "T", "tau_cal",
-                                  "s4_bar_met")}}
+                    "s4_score": s4_score_out}
 
-        # All of S0-S4 passed at the registered scope. S5 registry-depth
-        # validation is AUTOMATIC and never opt-in (v3 §8.3): when the
-        # full-window (registry_depth) data is supplied, S5 runs now and the
-        # survivor class is decided by its outcome — pass -> validated-green,
-        # fail -> on-watch-amber (v3 §8.4). Without full-window data the trial
-        # stays on-watch-amber with the s5 row pending (a stage not run cannot
-        # pass).
+        # v4.4 §3.2/§3.4: on canonical multi-horizon scopes (`horizon_*`),
+        # S0-S2 + S4 (incl. in-horizon CSCV PBO + 5-block consistency) + S3
+        # IS the full horizon-calibrated gauntlet — clearing all of them yields
+        # validated-green without S5 blocking shorter horizons.
+        if cfg.is_horizon_scope(scope_id):
+            cls = "validated-green"
+            self.ledger.decide(trial_id, "survivor", cls)
+            card_id = self._maybe_mint_card(
+                trial_id, "survivor", cls,
+                holdout_baseline=holdout_baseline,
+                horizon_provenance=horizon_provenance,
+            )
+            return {"trial_id": trial_id, "verdict": "survivor",
+                    "survivor_class": cls, "stages": results,
+                    "killed_at": None, "card_id": card_id,
+                    "holdout_baseline": holdout_baseline,
+                    "horizon_provenance": horizon_provenance,
+                    "s4_score": s4_score_out}
+
+        # Legacy S5 path for historical/harness scopes (`free_5y_top1k`, etc.):
+        # when full-window data is supplied, S5 decides validated-green vs amber.
         if full_prices is not None and full_spread_returns is not None:
             s5_scope = cfg.s5_scope_for(scope_id)
             self.ledger.update_var_stat(s5_scope, family=fam)
@@ -872,26 +921,28 @@ class GauntletRunner:
             self.ledger.update_var_stat(s5_scope, family=fam)
             cls = s5.detail["survivor_class"]
             self.ledger.decide(trial_id, "survivor", cls)
-            card_id = self._maybe_mint_card(trial_id, "survivor", cls,
-                                            holdout_baseline=holdout_baseline)
+            card_id = self._maybe_mint_card(
+                trial_id, "survivor", cls,
+                holdout_baseline=holdout_baseline,
+                horizon_provenance=horizon_provenance,
+            )
             return {"trial_id": trial_id, "verdict": "survivor",
                     "survivor_class": cls, "stages": results,
                     "killed_at": None, "s5": s5.detail, "card_id": card_id,
                     "holdout_baseline": holdout_baseline,
-                    "s4_score": {k: s4.detail.get(k) for k in
-                                 ("sr_ann", "t_net", "min_trl", "T", "tau_cal",
-                                  "s4_bar_met")}}
+                    "s4_score": s4_score_out}
 
         self.ledger.decide(trial_id, "survivor", "on-watch-amber")
-        card_id = self._maybe_mint_card(trial_id, "survivor", "on-watch-amber",
-                                        holdout_baseline=holdout_baseline)
+        card_id = self._maybe_mint_card(
+            trial_id, "survivor", "on-watch-amber",
+            holdout_baseline=holdout_baseline,
+            horizon_provenance=horizon_provenance,
+        )
         return {"trial_id": trial_id, "verdict": "survivor",
                 "survivor_class": "on-watch-amber", "stages": results,
                 "killed_at": None, "card_id": card_id,
                 "holdout_baseline": holdout_baseline,
-                "s4_score": {k: s4.detail.get(k) for k in
-                             ("sr_ann", "t_net", "min_trl", "T", "tau_cal",
-                              "s4_bar_met")}}
+                "s4_score": s4_score_out}
 
     def run_lead_lag_gauntlet(
         self,
@@ -1219,23 +1270,23 @@ class GauntletRunner:
         }
 
     def _maybe_mint_card(self, trial_id: str, verdict: str, survivor_class: str,
-                         holdout_baseline: dict | None = None) -> str | None:
-        """v4.2 mechanics: mint a card on EVERY S0-S2 passer (bronze+),
+                         holdout_baseline: dict | None = None,
+                         horizon_provenance: dict | None = None) -> str | None:
+        """v4.2/v4.4 mechanics: mint a card on EVERY S0-S2 passer (bronze+),
         behind the cards_v4_1 flag. Killed trials (S0-S2 failures,
         survivor_class='none') mint nothing. Owner handle: the trial's
         discoverer; operator sweeps use 'operator'. Returns the
-        read-back-verified card id or None.
-
-        soundness #10: `holdout_baseline` (frozen-holdout live-baseline) is
-        forwarded to the minter so it is persisted on the card."""
+        read-back-verified card id or None."""
         if self.card_minter is None:
             return None
         handle = self.ledger.con.execute(
             "SELECT discoverer_handle FROM trial WHERE trial_id=?", (trial_id,)
         ).fetchone()["discoverer_handle"] or "operator"
-        return self.card_minter.maybe_mint(trial_id, handle, verdict,
-                                           survivor_class,
-                                           holdout_baseline=holdout_baseline)
+        return self.card_minter.maybe_mint(
+            trial_id, handle, verdict, survivor_class,
+            holdout_baseline=holdout_baseline,
+            horizon_provenance=horizon_provenance,
+        )
 
     def _verdict(self, trial_id: str, results: list[StageResult], killed_at: str) -> dict:
         self.ledger.decide(trial_id, "killed", "none")
