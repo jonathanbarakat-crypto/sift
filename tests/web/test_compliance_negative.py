@@ -141,21 +141,39 @@ def test_zero_ticker_price_banned_phrase_or_pii_leak_across_all_endpoints(tmp_pa
         assert r_me.status_code == 200
         _assert_no_leaks(r_me.text, context="GET /api/auth/me")
 
-        # Catalog backed by real AAPL/MSFT/JPM/BAC parquet warehouse
+        # Catalog backed by real AAPL/MSFT/JPM/BAC parquet warehouse (zero pre-screened shortlist)
         r_cat = tc.get("/api/mining/catalog", headers=headers)
         assert r_cat.status_code == 200
         _assert_no_leaks(r_cat.text, context="GET /api/mining/catalog")
-        candidates = r_cat.json()["candidates"]
-        assert len(candidates) >= 1
-        assert candidates[0]["data_source"] == "eodhd_warehouse"
+        cat_body = r_cat.json()
+        assert cat_body["warehouse_ready"] is True
+        assert cat_body["candidates"] == []
+        assert len(cat_body["subspaces"]) >= 1
 
-        # Run every candidate in the warehouse catalog and inspect SSE + poll + trials + cards
+        # Run direct, anchored, and uniform_random slot modes and inspect SSE + poll + trials + cards
+        slot_runs = [
+            {
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "MSFT"},
+                "scope_id": "free_5y_top1k",
+            },
+            {
+                "slot_a": {"kind": "symbol", "value": "JPM"},
+                "slot_b": {"kind": "random", "subspace": "all"},
+                "scope_id": "free_5y_top1k",
+            },
+            {
+                "slot_a": {"kind": "random", "subspace": "all"},
+                "slot_b": {"kind": "random", "subspace": "all"},
+                "scope_id": "free_5y_top1k",
+            },
+        ]
         minted_card_ids = []
-        for cand in candidates[:2]:
+        for run_body in slot_runs:
             r_run = tc.post(
                 "/api/mining/runs",
                 headers=headers,
-                json={"candidate_id": cand["candidate_id"], "scope_id": "free_5y_top1k"},
+                json=run_body,
             )
             assert r_run.status_code == 202
             _assert_no_leaks(r_run.text, context="POST /api/mining/runs")
@@ -210,7 +228,11 @@ def test_zero_ticker_price_banned_phrase_or_pii_leak_across_all_endpoints(tmp_pa
         r_inject = tc.post(
             "/api/mining/runs",
             headers=headers,
-            json={"candidate_id": candidates[0]["candidate_id"], "tickers": ["AAPL", "MSFT"]},
+            json={
+                "slot_a": {"kind": "random", "subspace": "all"},
+                "slot_b": {"kind": "random", "subspace": "all"},
+                "tickers": ["AAPL", "MSFT"],
+            },
         )
         assert r_inject.status_code == 400
 
@@ -282,3 +304,117 @@ def test_production_mode_enforces_eodhd_beta_license_gate(tmp_path: Path, monkey
         assert cat.json()["candidates"] == []
         r_run = tc.post("/api/mining/runs", headers=headers, json={"example": True})
         assert r_run.status_code == 503
+
+
+def test_c2_english_word_tickers_no_false_500_while_blocking_real_leaks(tmp_path: Path):
+    """C2: Warehouse containing English-word tickers (ALL, IT, ON, DO, CONN, RUN,
+    A, F, T, V, NOW, LOW) plus BRK.B must NOT cause HTTP 500s on valid
+    responses, while genuine ticker leaks and invalid machine tokens still fail closed."""
+    from data import universe as pit_universe
+    from data.dollar_volume import _observed_fixed_holiday, us_only_holidays
+
+    word_tickers = ("ALL", "IT", "ON", "DO", "CONN", "RUN", "A", "F", "T", "V", "NOW", "LOW", "BRK.B")
+    wh_root = tmp_path / "wh_words"
+    rng = np.random.Generator(np.random.PCG64(314))
+    raw_dates = pd.bdate_range("2019-01-02", periods=1700)
+    hols: set = set()
+    for y in range(int(raw_dates[0].year), int(raw_dates[-1].year) + 2):
+        hols.update(us_only_holidays(y))
+        hols.add(_observed_fixed_holiday(y, 1, 1))
+        hols.add(_observed_fixed_holiday(y, 12, 25))
+    dates = pd.DatetimeIndex([d for d in raw_dates if d.date() not in hols])[:1600]
+    asof = dates[-1].strftime("%Y-%m-%d")
+
+    base = np.cumsum(rng.normal(0.0, 0.01, len(dates)))
+    e = rng.normal(0.0, 1.0, len(dates))
+    s = np.zeros(len(dates))
+    for t in range(1, len(dates)):
+        s[t] = 0.70 * s[t - 1] + 10.0 * e[t]
+
+    for sym in ("AAPL", "MSFT", *word_tickers):
+        if sym == "AAPL":
+            px = 150.0 * np.exp(base)
+        elif sym == "MSFT":
+            px = 150.0 * np.exp(base + s / 100.0)
+        else:
+            px = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, len(dates))))
+        df = pd.DataFrame({
+            "date": [d.strftime("%Y-%m-%d") for d in dates],
+            "open": px,
+            "high": px * 1.01,
+            "low": px * 0.99,
+            "close": px,
+            "adjusted_close": px,
+            "volume": np.full(len(dates), 1_000_000.0),
+            "dollar_volume": px * 1_000_000.0,
+            "symbol": f"{sym}.US",
+            "exchange": "US",
+        })
+        wh.write_parquet_atomic(df, wh.eod_parquet_path(str(wh_root), "US", sym))
+        wh.write_json_atomic([], wh.splits_json_path(str(wh_root), "US", sym))
+
+    assert pit_universe.main(["--warehouse", str(wh_root), "--n", "50", "--asof", asof]) == 0
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        warehouse_dir=wh_root,
+        card_secret=b"c2-word-ticker-secret",
+        allow_synthetic_examples=False,
+        s2_B=200,
+    )
+    with TestClient(app) as tc:
+        rt = app.state.runtime
+        inv = rt.call(rt.auth.create_invite, wave="wave-1", max_uses=1)
+        r_su = tc.post(
+            "/api/auth/signup",
+            json={
+                "email": "c2@quant.io",
+                "password": "very-strong-password-99",
+                "invite_code": inv["code"],
+                "tos_accepted": True,
+            },
+        )
+        assert r_su.status_code == 201
+        h = {"Authorization": f"Bearer {r_su.json()['session_token']}"}
+
+        assert tc.get("/api/onboarding", headers=h).status_code == 200
+        assert tc.get("/api/mining/catalog", headers=h).status_code == 200
+
+        for run_req in (
+            {"slot_a": {"kind": "symbol", "value": "AAPL"}, "slot_b": {"kind": "symbol", "value": "MSFT"}, "scope_id": "free_5y_top1k"},
+            {"slot_a": {"kind": "symbol", "value": "BRK-B"}, "slot_b": {"kind": "random", "subspace": "all"}, "scope_id": "free_5y_top1k"},
+            {"slot_a": {"kind": "random", "subspace": "all"}, "slot_b": {"kind": "random", "subspace": "all"}, "scope_id": "free_5y_top1k"},
+        ):
+            r_run = tc.post("/api/mining/runs", headers=h, json=run_req)
+            assert r_run.status_code == 202, r_run.text
+            rid = r_run.json()["run"]["run_id"]
+            for _ in range(120):
+                snap = tc.get(f"/api/mining/runs/{rid}", headers=h)
+                assert snap.status_code == 200, snap.text
+                if snap.json()["run"]["status"] == "completed":
+                    break
+                time.sleep(0.05)
+
+        r_trials = tc.get("/api/trials", headers=h)
+        assert r_trials.status_code == 200
+        trials = r_trials.json()["trials"]
+        card_id = next(t["card_id"] for t in trials if t["card_id"])
+        assert tc.get(f"/api/cards/{card_id}/face?with_image=true", headers=h).status_code == 200
+        assert tc.get("/api/vault", headers=h).status_code == 200
+        r_conn = tc.post("/api/connections", headers=h, json={"card_id": card_id})
+        assert r_conn.status_code == 201
+        assert tc.get("/api/connections", headers=h).status_code == 200
+        assert tc.get(f"/api/private/cards/{card_id}/spec", headers=h).status_code == 200
+
+        # Still fails closed on real prose leaks or tampered machine tokens
+        extra = frozenset(word_tickers) | {"AAPL", "MSFT"}
+        for bad_payload in (
+            {"message": "Check AAPL today"},
+            {"message": "Buy ALL now"},
+            {"message": "Look at A today"},
+            {"subspace_filter": "AAPL"},
+            {"card_id": "card-AAPL"},
+            {"trial_id": "trial-AAPL"},
+        ):
+            with pytest.raises(ComplianceError):
+                guard_api_payload(bad_payload, extra_symbols=extra)

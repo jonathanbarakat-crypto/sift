@@ -581,6 +581,7 @@ class GauntletRunner:
         # stays on-watch-amber with the s5 row pending (a stage not run cannot
         # pass).
         if full_prices is not None and full_spread_returns is not None:
+            s5_scope = cfg.s5_scope_for(scope_id)
             s5 = self.run_s5(
                 trial_id,
                 full_prices=full_prices,
@@ -589,9 +590,10 @@ class GauntletRunner:
                 delist_idx=delist_idx,
                 s2_B=s2_B,
                 seed=self.seed,
+                scope_id=s5_scope,
             )
             _record_and_emit(s5)
-            self.ledger.update_var_stat("registry_depth")
+            self.ledger.update_var_stat(s5_scope)
             cls = s5.detail["survivor_class"]
             self.ledger.decide(trial_id, "survivor", cls)
             card_id = self._maybe_mint_card(trial_id, "survivor", cls,

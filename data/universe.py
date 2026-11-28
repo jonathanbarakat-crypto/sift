@@ -55,6 +55,11 @@ if __package__ in (None, ""):
         _to_date,
         evaluate_symbol_dollar_volume,
     )
+    from data.sectors import (  # type: ignore
+        UNCLASSIFIED_SECTOR,
+        load_sector_map,
+        lookup_sector,
+    )
     from data.security_type import (  # type: ignore
         is_common_stock_metadata,
         strip_exchange_suffix,
@@ -72,6 +77,11 @@ else:
         MIN_MEDIAN_RAW_CLOSE_USD,
         _to_date,
         evaluate_symbol_dollar_volume,
+    )
+    from .sectors import (
+        UNCLASSIFIED_SECTOR,
+        load_sector_map,
+        lookup_sector,
     )
     from .security_type import is_common_stock_metadata, strip_exchange_suffix
 
@@ -91,7 +101,7 @@ DEFAULT_MIN_BARS = 20
 DEFAULT_MIN_AVG_DOLLAR_VOLUME = 1_000_000.0  # $1M mean daily dollar volume
 
 RANKED_COLUMNS = [
-    "rank", "symbol", "exchange", "avg_dollar_volume", "bars", "first_date", "last_date",
+    "rank", "symbol", "exchange", "sector", "avg_dollar_volume", "bars", "first_date", "last_date",
     "asof", "ended_before_asof", "delisted", "delist_idx_available",
 ]
 QUARANTINE_COLUMNS = [
@@ -314,6 +324,7 @@ def _evaluate_symbol_group(
     min_bars: int,
     min_avg_dollar_volume: float,
     splits_by_symbol: dict[str, list] | None,
+    sectors_by_symbol: dict[str, str] | None,
     vintage_end: date | str | None,
     ranked_rows: list[dict],
     quarantine_rows: list[dict],
@@ -377,9 +388,15 @@ def _evaluate_symbol_group(
         return bool(ev["splits_verified"])
 
     ended = ev["last_date"] < asof_date
+    sym_sector = (
+        lookup_sector(sectors_by_symbol, str(sym), exchange=str(ex or "US"))
+        if sectors_by_symbol
+        else UNCLASSIFIED_SECTOR
+    )
     ranked_rows.append({
         "symbol": sym,
         "exchange": ex,
+        "sector": sym_sector,
         "avg_dollar_volume": adv,
         "bars": n_bars,
         "first_date": ev["first_date"],
@@ -413,6 +430,7 @@ def build_ranked_table(
     min_avg_dollar_volume: float = 0.0,
     splits_by_symbol: dict[str, list] | None = None,
     symbol_metadata: dict[str, dict] | None = None,
+    sectors_by_symbol: dict[str, str] | None = None,
     vintage_end: date | str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Point-in-time ranking as of ``asof`` (YYYY-MM-DD).
@@ -483,6 +501,7 @@ def build_ranked_table(
             min_bars=min_bars,
             min_avg_dollar_volume=min_avg_dollar_volume,
             splits_by_symbol=splits_by_symbol,
+            sectors_by_symbol=sectors_by_symbol,
             vintage_end=vintage_end,
             ranked_rows=ranked_rows,
             quarantine_rows=quarantine_rows,
@@ -511,6 +530,7 @@ def build_ranked_table_from_warehouse(
     min_avg_dollar_volume: float = 0.0,
     splits_by_symbol: dict[str, list] | None = None,
     symbol_metadata: dict[str, dict] | None = None,
+    sectors_by_symbol: dict[str, str] | None = None,
     vintage_end: date | str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, int, int]:
     """Stream EOD parquets one file at a time to build ``(ranked, quarantine)``.
@@ -588,6 +608,7 @@ def build_ranked_table_from_warehouse(
                     min_bars=min_bars,
                     min_avg_dollar_volume=min_avg_dollar_volume,
                     splits_by_symbol=splits_by_symbol,
+                    sectors_by_symbol=sectors_by_symbol,
                     vintage_end=vintage_end,
                     ranked_rows=ranked_rows,
                     quarantine_rows=quarantine_rows,
@@ -659,6 +680,7 @@ def main(argv: list | None = None) -> int:
     log(f"streaming bars from {root}/eod …")
     splits_by_symbol = load_all_splits(root)
     symbol_metadata = load_symbol_metadata(root)
+    sectors_by_symbol = load_sector_map(root, exchange="US")
     ranked, quarantine, total_bars, total_symbols = build_ranked_table_from_warehouse(
         root,
         asof,
@@ -666,11 +688,13 @@ def main(argv: list | None = None) -> int:
         min_avg_dollar_volume=args.min_avg_dollar_volume,
         splits_by_symbol=splits_by_symbol,
         symbol_metadata=symbol_metadata,
+        sectors_by_symbol=sectors_by_symbol,
         vintage_end=vintage_end,
     )
     log(f"scanned {total_bars} bars, {total_symbols} symbols, "
         f"{len(splits_by_symbol)} cached splits file(s), "
-        f"{len(symbol_metadata)} symbol metadata entry(ies)")
+        f"{len(symbol_metadata)} symbol metadata entry(ies), "
+        f"{len(sectors_by_symbol)} sector mapping(s)")
     n_non_common = int(ranked.attrs.get("non_common_excluded", 0))
     n_splits_verified = int(ranked.attrs.get("splits_verified_symbols", 0))
     n_splits_missing = int(ranked.attrs.get("splits_missing_symbols", 0))
@@ -714,6 +738,11 @@ def main(argv: list | None = None) -> int:
 
     n_ended = int(ranked["ended_before_asof"].sum())
     n_ended_top = int(top["ended_before_asof"].sum())
+    top_sector_counts = (
+        {str(k): int(v) for k, v in top["sector"].value_counts().items()}
+        if (not top.empty and "sector" in top.columns)
+        else {}
+    )
     survivorship = ("none — names whose series ended before asof stay in the "
                     "ranking with ended_before_asof/delisted flags and their last_date")
     window_note = (
@@ -731,6 +760,7 @@ def main(argv: list | None = None) -> int:
             "symbols_with_splits_file": n_splits_verified,
             "symbols_without_splits_file": n_splits_missing,
         },
+        "sector_counts": top_sector_counts,
         "non_common_excluded": n_non_common,
         "ranked_path": ranked_path,
         "top_path": top_path,
