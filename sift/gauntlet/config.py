@@ -29,6 +29,11 @@ SCOPE_T = {
     # — the research_ prefix makes it impossible to confuse with production
     # scopes; S4's hurdle matches the 5y window.
     "research_5y_top1k": 1260,
+    # SYNTHETIC-only scopes for guided onboarding examples: completely isolated
+    # from production stratum_stats / stratum_epoch / BH-FDR pools.
+    "synthetic_1y": BARS_PER_YEAR,
+    "synthetic_5y": 1260,
+    "synthetic_registry_depth": 4032,
 }
 
 # S5 registry-depth validation (v3 §8.1-§8.4, design doc §2 S5 / §3.2):
@@ -152,10 +157,25 @@ S6_EFF_N_MIN = 1.0
 def tau_cal(scope_id: str) -> float:
     """Scope-matched t hurdle for S4: tau_cal ~ 3.5 for a 5-yr scope,
     3.0 at full depth (design doc §3.2 table). Research-grade 5y scopes
-    (``research_*``) share the 5y hurdle but are never production scopes."""
-    if scope_id == "free_5y_top1k" or scope_id.startswith("research_"):
+    (``research_*``) share the 5y hurdle but are never production scopes.
+    Synthetic onboarding scopes share their mirror horizon hurdle."""
+    if (
+        scope_id in ("free_5y_top1k", "synthetic_5y")
+        or scope_id.startswith("research_")
+    ):
         return S4_T_NET_5Y
     return S4_T_NET_FULL
+
+
+def s5_scope_for(scope_id: str) -> str:
+    """Return the S5 validation scope for `scope_id`.
+
+    Synthetic scopes route onto ``synthetic_registry_depth`` so onboarding
+    examples never read or mutate production ``registry_depth`` strata.
+    """
+    if str(scope_id).startswith("synthetic_"):
+        return "synthetic_registry_depth"
+    return S5_SCOPE
 
 
 def s5_variant_grid() -> tuple[dict, ...]:

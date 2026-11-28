@@ -13,7 +13,8 @@
     warehouseReady: false,
     activeSource: null,
     pollTimer: null,
-    selectedCardId: null
+    selectedCardId: null,
+    privateSpecSeq: 0
   };
 
   function $(id) { return document.getElementById(id); }
@@ -62,6 +63,7 @@
   }
 
   function clearAllPrivatePanels() {
+    state.privateSpecSeq += 1;
     clearEl($("live-private-spec-panel"));
     clearEl($("trial-private-spec-panel"));
     var cp = $("card-private-spec-slot");
@@ -102,6 +104,20 @@
     state.selectedCardId = null;
     stopStream();
     clearAllPrivatePanels();
+    if ($("slot-a-symbol")) $("slot-a-symbol").value = "";
+    if ($("slot-b-symbol")) $("slot-b-symbol").value = "";
+    if ($("slot-a-mode")) $("slot-a-mode").value = "random:all";
+    if ($("slot-b-mode")) $("slot-b-mode").value = "random:all";
+    if ($("live-verdict")) $("live-verdict").classList.add("hidden");
+    if ($("live-verdict-copy")) $("live-verdict-copy").textContent = "";
+    clearEl($("live-verdict-actions"));
+    clearEl($("trials-list"));
+    clearEl($("vault-list"));
+    clearEl($("archive-list"));
+    clearEl($("connections-list"));
+    clearEl($("card-face-panel"));
+    if ($("run-meta-line")) $("run-meta-line").textContent = "";
+    setMsg($("mine-msg"), "", "");
     $("app-view").classList.add("hidden");
     $("auth-view").classList.remove("hidden");
     $("logout-btn").classList.add("hidden");
@@ -285,10 +301,17 @@
     } else if (sa.kind === "symbol" || sb.kind === "symbol") {
       var subId = sa.kind === "random" ? sa.subspace : sb.subspace;
       var subInfo = subspaceById(subId);
-      var cnt = subInfo ? Math.max(subInfo.eligible_count - 1, 0) : "?";
+      var partnerDesc = "? partners";
+      if (subInfo) {
+        if (subId === "all") {
+          partnerDesc = "~" + Math.max(subInfo.eligible_count - 1, 0) + " partners";
+        } else {
+          partnerDesc = "up to " + subInfo.eligible_count + " partners";
+        }
+      }
       pill.className = "pill inf";
       pill.textContent = "Anchored Search (A ↔ ?)";
-      meta.textContent = "Anchor locked · " + (subInfo ? subInfo.label : subId) + " (~" + cnt + " partners)";
+      meta.textContent = "Anchor locked · " + (subInfo ? subInfo.label : subId) + " (" + partnerDesc + ")";
       summary.textContent = "Locks your anchor and draws a partner uniformly via PCG64 with zero hidden pre-screening. S5 full-depth check runs automatically.";
     } else {
       var infoA = subspaceById(sa.subspace);
@@ -297,6 +320,10 @@
       if (infoA && infoB) {
         if (sa.subspace === sb.subspace) {
           pairEstimate = String(Math.floor(infoA.eligible_count * (infoA.eligible_count - 1) / 2));
+        } else if (sa.subspace === "all" || sb.subspace === "all") {
+          var nAll = (sa.subspace === "all" ? infoA : infoB).eligible_count;
+          var s = (sa.subspace === "all" ? infoB : infoA).eligible_count;
+          pairEstimate = String(Math.floor(s * (s - 1) / 2) + Math.max(nAll - s, 0) * s);
         } else {
           pairEstimate = String(infoA.eligible_count * infoB.eligible_count);
         }
@@ -340,12 +367,17 @@
   // ---- Private Owner-Only Spec renderer (strictly separate from shareable card face) ----
   function renderPrivateSpecInto(container, url) {
     if (!container) return;
+    var seq = ++state.privateSpecSeq;
+    var expectedUid = state.user ? state.user.user_id : null;
     clearEl(container);
     var loading = mk("div", { className: "private-spec-box" });
     loading.appendChild(mk("p", { className: "fine-print mono", style: "margin:0" }, "Loading authenticated owner-only private spec…"));
     container.appendChild(loading);
 
     api(url).then(function (r) {
+      if (seq !== state.privateSpecSeq || !state.user || state.user.user_id !== expectedUid) {
+        return;
+      }
       clearEl(container);
       var box = mk("div", { className: "private-spec-box" });
       if (!r.ok || !r.data || !r.data.private_spec) {
@@ -376,6 +408,8 @@
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(txt).then(function () {
               copyBtn.textContent = "Copied (" + txt + ")";
+            }).catch(function () {
+              copyBtn.textContent = txt;
             });
           } else {
             copyBtn.textContent = txt;

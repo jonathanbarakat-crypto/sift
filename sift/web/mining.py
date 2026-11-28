@@ -47,6 +47,7 @@ import pandas as pd
 from data import sectors as sector_meta
 from data import universe as pit_universe
 from data import warehouse as wh
+from data.security_type import strip_exchange_suffix
 from sift import flags
 from sift.cards import CardError
 from sift.cards import copy as card_copy
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS beta_run (
     anchor_role     TEXT,
     anchor_id_hmac  TEXT,
     anchor_sector   TEXT,
+    draw_seed       INTEGER,
     cached          INTEGER NOT NULL DEFAULT 0,
     status          TEXT NOT NULL,          -- running | completed | failed
     verdict         TEXT NOT NULL,          -- pending | killed | survivor
@@ -109,6 +111,23 @@ CREATE TABLE IF NOT EXISTS beta_run (
 );
 CREATE INDEX IF NOT EXISTS idx_beta_run_user ON beta_run(user_id, created_at DESC);
 """
+
+
+def _synthetic_scope_for(scope_id: str) -> str:
+    """Isolate synthetic onboarding runs onto dedicated non-production scopes."""
+    if scope_id in ("free_1y_top1k", "synthetic_1y"):
+        return "synthetic_1y"
+    return "synthetic_5y"
+
+
+@dataclass(frozen=True)
+class _CachedReplay:
+    """Deferred SSE/DB completion for foreign-cached trials (hides cache oracle)."""
+
+    run_id: str
+    user_id: str
+    trial_id: str
+    mining_mode: str
 
 
 class MiningError(Exception):
@@ -215,11 +234,8 @@ class _WarehouseUniverse:
 
 
 def _symbol_stem(symbol: str, exchange: str = "US") -> str:
-    """Normalize a warehouse symbol (e.g. 'AAPL.US' or 'AAPL') to its EOD file stem."""
-    s = str(symbol).strip()
-    ex_suffix = f".{exchange.upper()}"
-    if s.upper().endswith(ex_suffix):
-        s = s[: -len(ex_suffix)]
+    """Normalize a warehouse symbol (e.g. 'AAPL.US', 'BRK.B.US') to its EOD file stem."""
+    s = strip_exchange_suffix(str(symbol or ""), exchange=exchange).strip()
     return s.replace("/", "_").replace("\\", "_")
 
 
@@ -291,16 +307,19 @@ def _read_universe_sectors(
     meta_map = sector_meta.load_sector_map(str(root), exchange=exchange)
     for k, v in meta_map.items():
         if v and v != sector_meta.UNCLASSIFIED_SECTOR:
-            out[k.upper()] = v
+            for var in sector_meta.symbol_stem_variants(k, exchange=exchange):
+                out.setdefault(var, v)
     if top_file is not None:
         with contextlib.suppress(Exception):
             df = wh.read_parquet(str(top_file))
             if df is not None and not df.empty and "symbol" in df.columns and "sector" in df.columns:
                 for _, row in df.iterrows():
-                    stem = _symbol_stem(str(row["symbol"]), exchange).upper()
                     sec = sector_meta.normalize_sector_bucket(row["sector"])
-                    if stem and sec != sector_meta.UNCLASSIFIED_SECTOR:
-                        out[stem] = sec
+                    if sec != sector_meta.UNCLASSIFIED_SECTOR:
+                        for var in sector_meta.symbol_stem_variants(
+                            str(row["symbol"]), exchange=exchange
+                        ):
+                            out[var] = sec
     return out
 
 
@@ -915,7 +934,7 @@ class PairCatalog:
         return [
             idx
             for idx, sym in enumerate(self._wh_symbols)
-            if self._wh_sectors.get(sym.upper()) == sub
+            if sector_meta.lookup_sector(self._wh_sectors, sym, exchange="US") == sub
         ]
 
     def _parse_slot(self, slot: Any) -> tuple[str, str]:
@@ -929,13 +948,21 @@ class PairCatalog:
                 c.isalnum() or c in "._-" for c in stem
             ):
                 raise MiningError("Invalid symbol format in slot.", 400)
-            if stem not in self._wh_symbol_idx:
+            matched = next(
+                (
+                    var
+                    for var in sector_meta.symbol_stem_variants(raw, exchange="US")
+                    if var in self._wh_symbol_idx
+                ),
+                None,
+            )
+            if matched is None:
                 # Generic error: never echo arbitrary user text or dump warehouse symbols.
                 raise MiningError(
                     "One or more symbols are not eligible in the active point-in-time universe.",
                     400,
                 )
-            return "symbol", stem
+            return "symbol", matched
         if kind == "random":
             sub = str(slot.get("subspace", "all") or "all").strip().lower()
             if sub != "all" and sub not in sector_meta.SECTOR_BUCKETS:
@@ -975,7 +1002,7 @@ class PairCatalog:
         if ka == "symbol" and kb == "symbol":
             ia, ib = self._wh_symbol_idx[va], self._wh_symbol_idx[vb]
             if ia == ib:
-                raise MiningError("Slot A and Slot B must select two distinct symbols.", 400)
+                raise MiningError("Both slots must select two distinct symbols.", 400)
             i, j = (ia, ib) if self._wh_symbols[ia].upper() < self._wh_symbols[ib].upper() else (ib, ia)
             res = _SlotResolution(
                 mining_mode="direct",
@@ -1001,11 +1028,11 @@ class PairCatalog:
             )
             anchor_hmac = hmac.new(
                 commitment_secret,
-                anchor_sym.encode("utf-8"),
+                f"anchor:v1:{sector_meta.normalize_symbol_stem(anchor_sym)}".encode("utf-8"),
                 hashlib.sha256,
-            ).hexdigest()[:24]
-            anchor_sec = self._wh_sectors.get(
-                anchor_sym, sector_meta.UNCLASSIFIED_SECTOR
+            ).hexdigest()[:32]
+            anchor_sec = sector_meta.lookup_sector(
+                self._wh_sectors, anchor_sym, exchange="US"
             )
             res = _SlotResolution(
                 mining_mode="anchored",
@@ -1029,16 +1056,40 @@ class PairCatalog:
                 u, v = int(drawn[0]), int(drawn[1])
                 sub_filter = va
             else:
-                pairs_pool = [
-                    (u, v) for u in pool_a for v in pool_b if u != v
-                ]
-                if not pairs_pool:
+                # Partition into disjoint C = A & B, A' = A \ B, B' = B \ A
+                # and sample uniformly in O(1) over unordered distinct pairs
+                # without 2x overlap bias or O(N*K) pair-list materialization.
+                set_a = set(pool_a)
+                set_b = set(pool_b)
+                common = sorted(set_a & set_b)
+                only_a = sorted(set_a - set_b)
+                only_b = sorted(set_b - set_a)
+                c, a, b = len(common), len(only_a), len(only_b)
+                n_cc = c * (c - 1) // 2
+                n_ac = a * c
+                n_cb = c * b
+                n_ab = a * b
+                total = n_cc + n_ac + n_cb + n_ab
+                if total == 0:
                     raise MiningError(
                         "Selected subspaces contain no distinct eligible pairs.",
                         400,
                     )
-                subspace_size = len(pairs_pool)
-                u, v = pairs_pool[int(rng.integers(0, len(pairs_pool)))]
+                k = int(rng.integers(0, total))
+                if k < n_cc:
+                    q = int((1 + math.isqrt(1 + 8 * k)) // 2)
+                    p = k - q * (q - 1) // 2
+                    u, v = common[p], common[q]
+                elif k < n_cc + n_ac:
+                    idx = k - n_cc
+                    u, v = only_a[idx // c], common[idx % c]
+                elif k < n_cc + n_ac + n_cb:
+                    idx = k - n_cc - n_ac
+                    u, v = common[idx // b], only_b[idx % b]
+                else:
+                    idx = k - n_cc - n_ac - n_cb
+                    u, v = only_a[idx // b], only_b[idx % b]
+                subspace_size = total
                 sub_filter = f"{va}_x_{vb}"
             i, j = (u, v) if self._wh_symbols[u].upper() < self._wh_symbols[v].upper() else (v, u)
             res = _SlotResolution(
@@ -1060,19 +1111,51 @@ class PairCatalog:
     def compute_live_abs_z_for_pair(
         self, sym_a: str, sym_b: str, *, formation: int = 60
     ) -> float | None:
-        """Compute current magnitude-only |z| for a warehouse pair (never signed)."""
+        """Compute current magnitude-only |z| on the trailing `formation` bars (O(formation)).
+
+        Returns None immediately when either leg is delisted or has non-finite /
+        non-positive prices in the trailing window (never returns stale pre-delist |z|).
+        """
         if not self.has_warehouse or self._wh_prices is None:
             return None
-        ia = self._wh_symbol_idx.get(sym_a.upper())
-        ib = self._wh_symbol_idx.get(sym_b.upper())
+        ia = next(
+            (
+                self._wh_symbol_idx[v]
+                for v in sector_meta.symbol_stem_variants(sym_a, exchange="US")
+                if v in self._wh_symbol_idx
+            ),
+            None,
+        )
+        ib = next(
+            (
+                self._wh_symbol_idx[v]
+                for v in sector_meta.symbol_stem_variants(sym_b, exchange="US")
+                if v in self._wh_symbol_idx
+            ),
+            None,
+        )
         if ia is None or ib is None or ia == ib:
             return None
-        pair = self._wh_prices[:, [ia, ib]]
-        valid = pair[np.all(np.isfinite(pair), axis=1)]
-        if valid.shape[0] < max(formation + 2, 12):
+        window = max(int(formation), 2)
+        if self._wh_prices.shape[0] < window:
             return None
-        ps = first_run.pair_series(valid, 0, 1, formation)
-        return _latest_abs_z(ps["spread"], window=formation)
+        tail = self._wh_prices[-window:, [ia, ib]]
+        if not np.all(np.isfinite(tail)) or np.any(tail <= 0.0):
+            return None
+        lx = np.log(tail[:, 0])
+        ly = np.log(tail[:, 1])
+        xc = lx - float(np.mean(lx))
+        yc = ly - float(np.mean(ly))
+        denom = float(np.dot(xc, xc))
+        if not math.isfinite(denom) or denom <= 1e-18:
+            return None
+        beta = float(np.dot(xc, yc) / denom)
+        spread = yc - beta * xc
+        sd = float(np.std(spread, ddof=1))
+        if not math.isfinite(sd) or sd <= 1e-12:
+            return round(0.0, 4)
+        z = abs(float((spread[-1] - float(np.mean(spread))) / sd))
+        return round(z, 4) if math.isfinite(z) else None
 
     def _build_warehouse_pair_input(
         self,
@@ -1159,7 +1242,9 @@ class PairCatalog:
             holdout_baseline=holdout_baseline,
             panel_corr=self._wh_panel_corr,
             m_screened=self._wh_m_screened,
-            current_abs_z=_latest_abs_z(ps["spread"], window=formation),
+            current_abs_z=self.compute_live_abs_z_for_pair(
+                si, sj, formation=formation
+            ),
         )
 
     def build_input(
@@ -1371,6 +1456,7 @@ class MiningStore:
             ("anchor_role", "TEXT"),
             ("anchor_id_hmac", "TEXT"),
             ("anchor_sector", "TEXT"),
+            ("draw_seed", "INTEGER"),
         )
         for name, ddl in additions:
             if name not in cols:
@@ -1415,6 +1501,7 @@ class MiningStore:
         anchor_role: str | None = None,
         anchor_id_hmac: str | None = None,
         anchor_sector: str | None = None,
+        draw_seed: int | None = None,
         killed_at: str | None = None,
         card_id: str | None = None,
         error_message: str | None = None,
@@ -1427,10 +1514,10 @@ class MiningStore:
                 "INSERT INTO beta_run"
                 " (run_id, user_id, trial_id, candidate_id, scope_id,"
                 "  mining_mode, subspace_filter, subspace_size,"
-                "  anchor_role, anchor_id_hmac, anchor_sector, cached,"
+                "  anchor_role, anchor_id_hmac, anchor_sector, draw_seed, cached,"
                 "  status, verdict, survivor_class, killed_at, card_id, error_message,"
                 "  created_at, completed_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     user_id,
@@ -1443,6 +1530,7 @@ class MiningStore:
                     anchor_role,
                     anchor_id_hmac,
                     anchor_sector,
+                    None if draw_seed is None else (int(draw_seed) & ((1 << 63) - 1)),
                     1 if cached else 0,
                     status,
                     verdict,
@@ -1561,11 +1649,11 @@ class MiningManager:
         self._frozen_epochs: set[str] = set()
 
     def _config_commitment(self, config_hash: str) -> str:
-        """Keyed HMAC commitment of config_hash for telemetry (prevents ticker
-        dictionary attacks against exported telemetry events)."""
+        """Keyed domain-separated HMAC commitment of config_hash for telemetry
+        (prevents ticker dictionary attacks against exported telemetry events)."""
         return hmac.new(
             self._commitment_secret,
-            config_hash.encode("utf-8"),
+            f"config:v1:{config_hash}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
 
@@ -1636,33 +1724,71 @@ class MiningManager:
         self, runner: GauntletRunner, scope_id: str, pair_in: _PairInput
     ) -> None:
         """sift #59: pre-register/freeze epoch 1 with panel_corr + m_screened
-        before any trial evaluates S3 so identical trials face identical bars."""
-        if scope_id in self._frozen_epochs:
-            return
-        existing = self.ledger.stratum_epoch_stats(scope_id, epoch=1)
-        if existing is not None:
-            self._frozen_epochs.add(scope_id)
-            return
-        corr = pair_in.panel_corr
-        if corr is not None and corr.shape[0] >= 2:
-            runner.set_admission_epoch(
-                scope_id,
-                epoch=1,
-                panel_corr=corr,
-                m_trials=max(pair_in.m_screened, 1),
-                detail={"vintage": pair_in.vintage[:16], "m_screened": pair_in.m_screened},
+        before any trial evaluates S3 so identical trials face identical bars.
+
+        Synthetic examples freeze strictly into ``synthetic_*`` epochs and
+        never touch production epochs; production scopes freeze directly from
+        the loaded warehouse correlation panel (`self.catalog._wh_panel_corr`).
+        """
+
+        def _freeze_one(
+            target_scope: str, corr: np.ndarray | None, m_screened: int
+        ) -> None:
+            if target_scope in self._frozen_epochs:
+                return
+            existing = self.ledger.stratum_epoch_stats(target_scope, epoch=1)
+            if existing is not None:
+                self._frozen_epochs.add(target_scope)
+                return
+            m = max(int(m_screened), 1)
+            if corr is not None and corr.shape[0] >= 2:
+                runner.set_admission_epoch(
+                    target_scope,
+                    epoch=1,
+                    panel_corr=corr,
+                    m_trials=m,
+                    detail={"vintage": pair_in.vintage[:16], "m_screened": m},
+                )
+            else:
+                runner.set_admission_epoch(
+                    target_scope,
+                    epoch=1,
+                    n_eff=float(m),
+                    rho_bar=0.0,
+                    m_trials=m,
+                    method="a3_avg_corr",
+                    detail={"vintage": pair_in.vintage[:16], "m_screened": m},
+                )
+            self._frozen_epochs.add(target_scope)
+
+        is_synth_scope = str(scope_id).startswith("synthetic_")
+        is_synth_data = pair_in.vintage == "synthetic-example-v1"
+        if is_synth_scope and not is_synth_data:
+            raise MiningError("Synthetic scope cannot run warehouse data.", 400)
+        if not is_synth_scope and is_synth_data:
+            raise MiningError(
+                "Synthetic examples cannot write to production admission epochs.",
+                400,
             )
-        else:
-            runner.set_admission_epoch(
-                scope_id,
-                epoch=1,
-                n_eff=float(max(pair_in.m_screened, 1)),
-                rho_bar=0.0,
-                m_trials=max(pair_in.m_screened, 1),
-                method="a3_avg_corr",
-                detail={"vintage": pair_in.vintage[:16], "m_screened": pair_in.m_screened},
+
+        if is_synth_scope:
+            _freeze_one(scope_id, pair_in.panel_corr, pair_in.m_screened)
+            if pair_in.full_prices is not None:
+                _freeze_one(
+                    cfg.s5_scope_for(scope_id),
+                    pair_in.panel_corr,
+                    pair_in.m_screened,
+                )
+            return
+
+        wh_corr = self.catalog._wh_panel_corr
+        wh_m = int(self.catalog._wh_m_screened)
+        if wh_corr is None or wh_corr.shape[0] < 2 or wh_m < 1:
+            raise MiningError(
+                "Warehouse correlation panel is unavailable for A.3 admission epoch.",
+                503,
             )
-        self._frozen_epochs.add(scope_id)
+        _freeze_one(scope_id, wh_corr, wh_m)
 
     def prepare_run(
         self,
@@ -1676,7 +1802,7 @@ class MiningManager:
         open_z: float,
         close_z: float,
         draw_seed: int | None = None,
-    ) -> tuple[dict[str, Any], _PairInput | None]:
+    ) -> tuple[dict[str, Any], _PairInput | _CachedReplay | None]:
         """Pre-register trial BEFORE any gauntlet computation (v3 §5).
 
         Handles unified slot mining (`direct` / `anchored` / `uniform_random`,
@@ -1685,7 +1811,7 @@ class MiningManager:
         """
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         if slot_a is not None and slot_b is not None:
-            seed_val = (
+            raw_seed = (
                 int(draw_seed)
                 if draw_seed is not None
                 else int.from_bytes(
@@ -1693,10 +1819,12 @@ class MiningManager:
                     "little",
                 )
             )
+            seed_val: int | None = raw_seed & ((1 << 63) - 1)
+            exec_scope_id = scope_id
             slot_res, pair_in = self.catalog.resolve_slots(
                 slot_a=slot_a,
                 slot_b=slot_b,
-                scope_id=scope_id,
+                scope_id=exec_scope_id,
                 formation=formation,
                 open_z=open_z,
                 close_z=close_z,
@@ -1706,9 +1834,11 @@ class MiningManager:
             effective_cid = f"slot-{slot_res.mining_mode}"
         else:
             assert candidate_id is not None
+            seed_val = None
+            exec_scope_id = _synthetic_scope_for(scope_id)
             _, pair_in = self.catalog.build_input(
                 candidate_id,
-                scope_id=scope_id,
+                scope_id=exec_scope_id,
                 formation=formation,
                 open_z=open_z,
                 close_z=close_z,
@@ -1724,13 +1854,13 @@ class MiningManager:
         existing = self.ledger.con.execute(
             "SELECT trial_id, verdict, survivor_class FROM trial"
             " WHERE family='pairs' AND scope_id=? AND config_hash=? AND data_vintage_hash=?",
-            (scope_id, cfg_hash, pair_in.vintage),
+            (exec_scope_id, cfg_hash, pair_in.vintage),
         ).fetchone()
         ledger_cached = existing is not None
 
         trial = self.ledger.register(
             "pairs",
-            scope_id,
+            exec_scope_id,
             pair_in.params,
             pair_in.vintage,
             provenance="user_initiated",
@@ -1749,20 +1879,25 @@ class MiningManager:
         self._put_channel(run_id, ch)
 
         if not ledger_cached:
+            reg_payload: dict[str, Any] = {
+                "trial_id": trial.trial_id,
+                "scope_id": exec_scope_id,
+                "mining_mode": slot_res.mining_mode,
+                "subspace_filter": slot_res.subspace_filter,
+                "subspace_size": slot_res.subspace_size,
+                "provenance": "user_initiated",
+                # Keyed HMAC commitment — never raw SHA-256 of pair symbols.
+                "config_commitment": self._config_commitment(trial.config_hash),
+                "beta": True,
+            }
+            if slot_res.anchor_role is not None:
+                reg_payload["anchor_role"] = slot_res.anchor_role
+                reg_payload["anchor_id_hmac"] = slot_res.anchor_id_hmac
+                reg_payload["anchor_sector"] = slot_res.anchor_sector
             self._fast_call(
                 self.telemetry.record,
                 "trial_registered",
-                {
-                    "trial_id": trial.trial_id,
-                    "scope_id": scope_id,
-                    "mining_mode": slot_res.mining_mode,
-                    "subspace_filter": slot_res.subspace_filter,
-                    "subspace_size": slot_res.subspace_size,
-                    "provenance": "user_initiated",
-                    # Keyed HMAC commitment — never raw SHA-256 of pair symbols.
-                    "config_commitment": self._config_commitment(trial.config_hash),
-                    "beta": True,
-                },
+                reg_payload,
                 user_id=user_id,
             )
 
@@ -1771,92 +1906,146 @@ class MiningManager:
             "subspace_filter": slot_res.subspace_filter,
             "subspace_size": slot_res.subspace_size,
         }
-        if slot_res.anchor_sector is not None:
-            mode_meta["anchor_sector"] = slot_res.anchor_sector
 
-        # Case 2: Trial already decided in ledger -> instant cached replay.
+        # Case 2: Trial already decided in ledger.
         if ledger_cached and trial.verdict != "pending":
-            stages = [_stage_to_public(r) for r in self.ledger.stages(trial.trial_id)]
-            killed_at = next(
-                (
-                    s["stage"]
-                    for s in stages
-                    if s["status"] == "fail" and s["stage"] in ("s0", "s1", "s2")
-                ),
-                None,
-            )
-            owned_card_id = self._find_owned_card_for_trial(trial.trial_id, user_id)
+            if cached_for_user:
+                stages = [
+                    _stage_to_public(r) for r in self.ledger.stages(trial.trial_id)
+                ]
+                killed_at = next(
+                    (
+                        s["stage"]
+                        for s in stages
+                        if s["status"] == "fail" and s["stage"] in ("s0", "s1", "s2")
+                    ),
+                    None,
+                )
+                owned_card_id = self._find_owned_card_for_trial(
+                    trial.trial_id, user_id
+                )
+                self._fast_call(
+                    self.runs.insert_run,
+                    run_id=run_id,
+                    user_id=user_id,
+                    trial_id=trial.trial_id,
+                    candidate_id=effective_cid,
+                    scope_id=exec_scope_id,
+                    mining_mode=slot_res.mining_mode,
+                    subspace_filter=slot_res.subspace_filter,
+                    subspace_size=slot_res.subspace_size,
+                    anchor_role=slot_res.anchor_role,
+                    anchor_id_hmac=slot_res.anchor_id_hmac,
+                    anchor_sector=slot_res.anchor_sector,
+                    draw_seed=seed_val,
+                    cached=True,
+                    status="completed",
+                    verdict=trial.verdict,
+                    survivor_class=trial.survivor_class,
+                    killed_at=killed_at,
+                    card_id=owned_card_id,
+                )
+                try:
+                    ch.publish(
+                        "registered",
+                        {
+                            "run_id": run_id,
+                            "trial_id": trial.trial_id,
+                            "scope_id": exec_scope_id,
+                            "cached": True,
+                            **mode_meta,
+                        },
+                    )
+                    for s in stages:
+                        if s["status"] != "pending":
+                            ch.publish("stage", s)
+                    ch.publish(
+                        "verdict",
+                        {
+                            "run_id": run_id,
+                            "trial_id": trial.trial_id,
+                            "verdict": trial.verdict,
+                            "survivor_class": trial.survivor_class,
+                            "killed_at": killed_at,
+                            "card_id": owned_card_id,
+                            "cached": True,
+                            "mining_mode": slot_res.mining_mode,
+                            "private_spec_eligible": bool(
+                                slot_res.mining_mode == "direct"
+                                or trial.verdict == "survivor"
+                            ),
+                            "verdict_copy": _safe_verdict_copy(
+                                trial.verdict,
+                                killed_at=killed_at,
+                                survivor_class=trial.survivor_class,
+                                handle=user_id,
+                            ),
+                        },
+                    )
+                finally:
+                    ch.finish(run_id, "completed")
+                return (
+                    {
+                        "run_id": run_id,
+                        "trial_id": trial.trial_id,
+                        "scope_id": exec_scope_id,
+                        "cached": True,
+                        "status": "completed",
+                        "stream_url": f"/api/mining/runs/{run_id}/stream",
+                        "poll_url": f"/api/mining/runs/{run_id}",
+                        **mode_meta,
+                    },
+                    None,
+                )
+
+            # Foreign-cached trial: return uniform status="running" + async replay
+            # so neither status nor response shape leaks prior exploration.
             self._fast_call(
                 self.runs.insert_run,
                 run_id=run_id,
                 user_id=user_id,
                 trial_id=trial.trial_id,
                 candidate_id=effective_cid,
-                scope_id=scope_id,
+                scope_id=exec_scope_id,
                 mining_mode=slot_res.mining_mode,
                 subspace_filter=slot_res.subspace_filter,
                 subspace_size=slot_res.subspace_size,
                 anchor_role=slot_res.anchor_role,
                 anchor_id_hmac=slot_res.anchor_id_hmac,
                 anchor_sector=slot_res.anchor_sector,
-                cached=cached_for_user,
-                status="completed",
-                verdict=trial.verdict,
-                survivor_class=trial.survivor_class,
-                killed_at=killed_at,
-                card_id=owned_card_id,
+                draw_seed=seed_val,
+                cached=False,
+                status="running",
+                verdict="pending",
+                survivor_class="none",
             )
-            try:
-                ch.publish(
-                    "registered",
-                    {
-                        "run_id": run_id,
-                        "trial_id": trial.trial_id,
-                        "scope_id": scope_id,
-                        "cached": cached_for_user,
-                        **mode_meta,
-                    },
-                )
-                for s in stages:
-                    if s["status"] != "pending":
-                        ch.publish("stage", s)
-                ch.publish(
-                    "verdict",
-                    {
-                        "run_id": run_id,
-                        "trial_id": trial.trial_id,
-                        "verdict": trial.verdict,
-                        "survivor_class": trial.survivor_class,
-                        "killed_at": killed_at,
-                        "card_id": owned_card_id,
-                        "cached": cached_for_user,
-                        "mining_mode": slot_res.mining_mode,
-                        "private_spec_eligible": bool(
-                            slot_res.mining_mode == "direct"
-                            or trial.verdict == "survivor"
-                        ),
-                        "verdict_copy": _safe_verdict_copy(
-                            trial.verdict,
-                            killed_at=killed_at,
-                            survivor_class=trial.survivor_class,
-                            handle=user_id,
-                        ),
-                    },
-                )
-            finally:
-                ch.finish(run_id, "completed")
+            ch.publish(
+                "registered",
+                {
+                    "run_id": run_id,
+                    "trial_id": trial.trial_id,
+                    "scope_id": exec_scope_id,
+                    "cached": False,
+                    **mode_meta,
+                },
+            )
             return (
                 {
                     "run_id": run_id,
                     "trial_id": trial.trial_id,
-                    "scope_id": scope_id,
-                    "cached": cached_for_user,
-                    "status": "completed",
+                    "scope_id": exec_scope_id,
+                    "cached": False,
+                    "status": "running",
                     "stream_url": f"/api/mining/runs/{run_id}/stream",
                     "poll_url": f"/api/mining/runs/{run_id}",
                     **mode_meta,
                 },
-                None,
+                _CachedReplay(
+                    run_id=run_id,
+                    user_id=user_id,
+                    trial_id=trial.trial_id,
+                    mining_mode=slot_res.mining_mode,
+                ),
             )
 
         # Case 3: Trial is ALREADY executing on another request -> coalesce!
@@ -1875,13 +2064,14 @@ class MiningManager:
                 user_id=user_id,
                 trial_id=trial.trial_id,
                 candidate_id=effective_cid,
-                scope_id=scope_id,
+                scope_id=exec_scope_id,
                 mining_mode=slot_res.mining_mode,
                 subspace_filter=slot_res.subspace_filter,
                 subspace_size=slot_res.subspace_size,
                 anchor_role=slot_res.anchor_role,
                 anchor_id_hmac=slot_res.anchor_id_hmac,
                 anchor_sector=slot_res.anchor_sector,
+                draw_seed=seed_val,
                 cached=cached_for_user,
                 status="running",
                 verdict="pending",
@@ -1892,7 +2082,7 @@ class MiningManager:
                 {
                     "run_id": run_id,
                     "trial_id": trial.trial_id,
-                    "scope_id": scope_id,
+                    "scope_id": exec_scope_id,
                     "cached": cached_for_user,
                     **mode_meta,
                 },
@@ -1901,7 +2091,7 @@ class MiningManager:
                 {
                     "run_id": run_id,
                     "trial_id": trial.trial_id,
-                    "scope_id": scope_id,
+                    "scope_id": exec_scope_id,
                     "cached": cached_for_user,
                     "status": "running",
                     "stream_url": f"/api/mining/runs/{run_id}/stream",
@@ -1920,13 +2110,14 @@ class MiningManager:
                 user_id=user_id,
                 trial_id=trial.trial_id,
                 candidate_id=effective_cid,
-                scope_id=scope_id,
+                scope_id=exec_scope_id,
                 mining_mode=slot_res.mining_mode,
                 subspace_filter=slot_res.subspace_filter,
                 subspace_size=slot_res.subspace_size,
                 anchor_role=slot_res.anchor_role,
                 anchor_id_hmac=slot_res.anchor_id_hmac,
                 anchor_sector=slot_res.anchor_sector,
+                draw_seed=seed_val,
                 cached=False,
                 status="failed",
                 verdict="pending",
@@ -1947,7 +2138,7 @@ class MiningManager:
                 {
                     "run_id": run_id,
                     "trial_id": trial.trial_id,
-                    "scope_id": scope_id,
+                    "scope_id": exec_scope_id,
                     "cached": False,
                     "status": "failed",
                     "stream_url": f"/api/mining/runs/{run_id}/stream",
@@ -1968,13 +2159,14 @@ class MiningManager:
             user_id=user_id,
             trial_id=trial.trial_id,
             candidate_id=effective_cid,
-            scope_id=scope_id,
+            scope_id=exec_scope_id,
             mining_mode=slot_res.mining_mode,
             subspace_filter=slot_res.subspace_filter,
             subspace_size=slot_res.subspace_size,
             anchor_role=slot_res.anchor_role,
             anchor_id_hmac=slot_res.anchor_id_hmac,
             anchor_sector=slot_res.anchor_sector,
+            draw_seed=seed_val,
             cached=False,
             status="running",
             verdict="pending",
@@ -1985,7 +2177,7 @@ class MiningManager:
             {
                 "run_id": run_id,
                 "trial_id": trial.trial_id,
-                "scope_id": scope_id,
+                "scope_id": exec_scope_id,
                 "cached": False,
                 **mode_meta,
             },
@@ -1994,7 +2186,7 @@ class MiningManager:
             {
                 "run_id": run_id,
                 "trial_id": trial.trial_id,
-                "scope_id": scope_id,
+                "scope_id": exec_scope_id,
                 "cached": False,
                 "status": "running",
                 "stream_url": f"/api/mining/runs/{run_id}/stream",
@@ -2003,6 +2195,93 @@ class MiningManager:
             },
             pair_in,
         )
+
+    def replay_cached_run(self, replay: _CachedReplay) -> None:
+        """Complete a foreign-cached run asynchronously so status/SSE matches fresh runs."""
+        final_status = "failed"
+        try:
+            trial = self.ledger.get(replay.trial_id)
+            stages = [
+                _stage_to_public(r) for r in self.ledger.stages(replay.trial_id)
+            ]
+            killed_at = next(
+                (
+                    s["stage"]
+                    for s in stages
+                    if s["status"] == "fail" and s["stage"] in ("s0", "s1", "s2")
+                ),
+                None,
+            )
+            owned_card_id = self._find_owned_card_for_trial(
+                replay.trial_id, replay.user_id
+            )
+            self._fast_call(
+                self.runs.complete_run,
+                replay.run_id,
+                status="completed",
+                verdict=trial.verdict,
+                survivor_class=trial.survivor_class,
+                killed_at=killed_at,
+                card_id=owned_card_id,
+            )
+            final_status = "completed"
+            ch = self._get_channel_mem(replay.run_id)
+            if ch is not None:
+                try:
+                    for s in stages:
+                        if s["status"] != "pending":
+                            ch.publish("stage", s)
+                    ch.publish(
+                        "verdict",
+                        {
+                            "run_id": replay.run_id,
+                            "trial_id": replay.trial_id,
+                            "verdict": trial.verdict,
+                            "survivor_class": trial.survivor_class,
+                            "killed_at": killed_at,
+                            "card_id": owned_card_id,
+                            "cached": False,
+                            "mining_mode": replay.mining_mode,
+                            "private_spec_eligible": bool(
+                                replay.mining_mode == "direct"
+                                or trial.verdict == "survivor"
+                            ),
+                            "verdict_copy": _safe_verdict_copy(
+                                trial.verdict,
+                                killed_at=killed_at,
+                                survivor_class=trial.survivor_class,
+                                handle=replay.user_id,
+                            ),
+                        },
+                    )
+                finally:
+                    ch.finish(replay.run_id, "completed")
+        except Exception as exc:  # noqa: BLE001
+            with contextlib.suppress(Exception):
+                self._fast_call(
+                    self.runs.complete_run,
+                    replay.run_id,
+                    status="failed",
+                    verdict="pending",
+                    survivor_class="none",
+                    error_message="Mining run failed.",
+                )
+            ch = self._get_channel_mem(replay.run_id)
+            if ch is not None:
+                try:
+                    ch.publish(
+                        "error",
+                        {
+                            "run_id": replay.run_id,
+                            "error": f"Mining run failed ({type(exc).__name__}).",
+                        },
+                    )
+                finally:
+                    ch.finish(replay.run_id, "failed")
+        finally:
+            ch = self._get_channel_mem(replay.run_id)
+            if ch is not None:
+                ch.finish(replay.run_id, final_status)
 
     def execute_run(
         self,
@@ -2212,9 +2491,8 @@ class MiningManager:
         mining_mode = str(row["mining_mode"]) if "mining_mode" in cols else "example"
         subspace_filter = str(row["subspace_filter"]) if "subspace_filter" in cols else "all"
         subspace_size = int(row["subspace_size"]) if "subspace_size" in cols else 1
-        anchor_sector = row["anchor_sector"] if "anchor_sector" in cols else None
         verdict = str(row["verdict"])
-        snap: dict[str, Any] = {
+        return {
             "run_id": str(row["run_id"]),
             "trial_id": str(row["trial_id"]),
             "candidate_id": str(row["candidate_id"]),
@@ -2244,9 +2522,6 @@ class MiningManager:
             if row["completed_at"] is None
             else float(row["completed_at"]),
         }
-        if anchor_sector:
-            snap["anchor_sector"] = str(anchor_sector)
-        return snap
 
     def render_owned_face_or_none(
         self, card_id: str | None, user_id: str
@@ -2412,7 +2687,7 @@ class MiningManager:
         # Stages via _stage_to_public (already strips S0 beta_hat).
         stages = [_stage_to_public(r) for r in self.ledger.stages(trial_id)]
 
-        # Magnitude-only live |z| (never signed).
+        # Magnitude-only live |z| (never signed; honest "unavailable" when delisted/missing).
         abs_z: float | None = None
         if card is not None:
             abs_z = self.current_abs_z(str(card.card_id))
@@ -2422,9 +2697,11 @@ class MiningManager:
             )
         if abs_z is not None:
             abs_z = round(abs(float(abs_z)), 4)
-
-        band = card_copy.gauge_band(abs_z if abs_z is not None else 0.0)
-        band_label = card_copy.gauge_label(band)
+            band = card_copy.gauge_band(abs_z)
+            band_label = card_copy.gauge_label(band)
+        else:
+            band = "unavailable"
+            band_label = "live spread magnitude unavailable"
 
         durability: dict[str, Any] = {
             "hits_trailing_12m": None,

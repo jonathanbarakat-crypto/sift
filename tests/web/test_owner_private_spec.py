@@ -56,12 +56,24 @@ def _write_eod(wh_root: Path, sym: str, dates: pd.DatetimeIndex, px: np.ndarray,
     wh.write_json_atomic([], wh.splits_json_path(str(wh_root), "US", sym))
 
 
+def _us_trading_dates(start: str, n_bars: int) -> pd.DatetimeIndex:
+    from data.dollar_volume import _observed_fixed_holiday, us_only_holidays
+
+    raw = pd.bdate_range(start, periods=n_bars + 100)
+    hols: set = set()
+    for y in range(int(raw[0].year), int(raw[-1].year) + 2):
+        hols.update(us_only_holidays(y))
+        hols.add(_observed_fixed_holiday(y, 1, 1))
+        hols.add(_observed_fixed_holiday(y, 12, 25))
+    return pd.DatetimeIndex([d for d in raw if d.date() not in hols])[:n_bars]
+
+
 def _seed_sectored_pit_warehouse(wh_root: Path) -> str:
     """Seed a PIT warehouse with planted cointegrated tech pair (AAPL/MSFT),
     uncorrelated financials pair (JPM/BAC), energy stock (XOM), and quarantined
     corrupt symbol (BADQ), plus SEC-style sector metadata."""
     rng = np.random.Generator(np.random.PCG64(2026))
-    dates = pd.bdate_range("2019-01-02", periods=1600)
+    dates = _us_trading_dates("2019-01-02", 1600)
     asof = dates[-1].strftime("%Y-%m-%d")
 
     # AAPL / MSFT: planted cointegrated pair (survives S0-S2 -> mints card)
@@ -409,11 +421,15 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
             assert bad_tok not in r_ps.text
 
         # Cross-user isolation: Bob CANNOT inspect Alice's private card or trial spec
+        # Uniform 404 prevents foreign card_id / trial_id existence oracles.
         r_bob_card = tc.get(f"/api/private/cards/{card_id}/spec", headers=h_bob)
-        assert r_bob_card.status_code == 403
+        assert r_bob_card.status_code == 404
+        assert "no-store" in r_bob_card.headers.get("cache-control", "")
+        assert "noindex" in r_bob_card.headers.get("x-robots-tag", "")
         assert "AAPL" not in r_bob_card.text and "MSFT" not in r_bob_card.text
         r_bob_trial = tc.get(f"/api/private/trials/{trial_id}/spec", headers=h_bob)
         assert r_bob_trial.status_code == 404
+        assert "no-store" in r_bob_trial.headers.get("cache-control", "")
         assert "AAPL" not in r_bob_trial.text and "MSFT" not in r_bob_trial.text
 
         # ---- Mode 1 (Killed Direct Hypothesis: JPM <-> BAC) -> STILL eligible for private spec ----
@@ -449,10 +465,11 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
         assert anc_meta["mining_mode"] == "anchored"
         assert anc_meta["subspace_filter"] == "financials"
         assert anc_meta["subspace_size"] == 2
-        assert anc_meta["anchor_sector"] == "energy"
+        assert "anchor_sector" not in anc_meta
         for tk in ("XOM", "JPM", "BAC"):
             assert tk not in r_anc.text
         anc_done = _wait_run(tc, anc_meta["run_id"], h_bob)
+        assert "anchor_sector" not in anc_done
         # Killed anchored trial MUST NOT reveal the server-drawn unknown leg (Decision 1)!
         if anc_done["verdict"] == "killed":
             assert anc_done["private_spec_eligible"] is False
@@ -485,7 +502,9 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
 
         # ---- Kill-switch SIFT_OWNER_PRIVATE_SPEC=0 -> 503 fail-closed ----
         flags.set_flag(flags.FLAG_OWNER_PRIVATE_SPEC, False)
-        assert tc.get(f"/api/private/cards/{card_id}/spec", headers=h_alice).status_code == 503
+        r_ks_card = tc.get(f"/api/private/cards/{card_id}/spec", headers=h_alice)
+        assert r_ks_card.status_code == 503
+        assert "no-store" in r_ks_card.headers.get("cache-control", "")
         assert tc.get(f"/api/private/trials/{trial_id}/spec", headers=h_alice).status_code == 503
         flags.set_flag(flags.FLAG_OWNER_PRIVATE_SPEC, True)
 
@@ -495,3 +514,414 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
         assert "private_spec_viewed" in exported
         for secret in ("AAPL", "MSFT", "JPM", "BAC", "XOM", "BADQ", "alice@quant.io", "bob@quant.io"):
             assert secret not in exported
+
+
+# ============================================================================
+# 4. Stage 2 Remediations: C1, C3, H1, H2, H3, H4, M1, M2, M3, M5
+# ============================================================================
+
+
+def test_c1_synthetic_examples_never_touch_production_epochs(tmp_path: Path):
+    """C1: running synthetic examples FIRST isolates stats/epochs onto
+    synthetic_5y / synthetic_registry_depth; production free_5y_top1k freezes
+    epoch 1 directly from catalog._wh_panel_corr and _wh_m_screened."""
+    wh_root = tmp_path / "warehouse"
+    _seed_sectored_pit_warehouse(wh_root)
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        warehouse_dir=wh_root,
+        card_secret=b"synth-iso-secret",
+        allow_synthetic_examples=True,
+        s2_B=200,
+    )
+    with TestClient(app) as tc:
+        rt = tc.app.state.runtime
+        alice = _signup(tc, "alice-c1@quant.io")
+        h_alice = {"Authorization": f"Bearer {alice['session_token']}"}
+
+        # 1. Run synthetic example first (requests scope_id='free_5y_top1k', routed to synthetic_5y)
+        r_ex = tc.post(
+            "/api/mining/runs",
+            headers=h_alice,
+            json={"example": True, "scope_id": "free_5y_top1k"},
+        )
+        assert r_ex.status_code == 202
+        ex_meta = r_ex.json()["run"]
+        assert ex_meta["scope_id"] == "synthetic_5y"
+        ex_done = _wait_run(tc, ex_meta["run_id"], h_alice)
+        assert ex_done["verdict"] == "survivor"
+
+        # Production scopes and registry_depth have ZERO rows after synthetic run!
+        for prod_scope in ("free_5y_top1k", "free_1y_top1k", "registry_depth"):
+            assert rt.engine_call(rt.ledger.stratum_epoch_stats, prod_scope, 1) is None
+            n_prod, _ = rt.engine_call(rt.ledger.stratum_stats, prod_scope)
+            assert n_prod == 0
+        assert rt.engine_call(rt.ledger.stratum_epoch_stats, "synthetic_5y", 1) is not None
+        assert rt.engine_call(rt.ledger.stratum_epoch_stats, "synthetic_registry_depth", 1) is not None
+
+        # 2. Now run real warehouse pair -> freezes free_5y_top1k from warehouse panel
+        r_wh = tc.post(
+            "/api/mining/runs",
+            headers=h_alice,
+            json={
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "MSFT"},
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r_wh.status_code == 202
+        _wait_run(tc, r_wh.json()["run"]["run_id"], h_alice)
+        ep = rt.engine_call(rt.ledger.stratum_epoch_stats, "free_5y_top1k", 1)
+        assert ep is not None
+        assert ep["n_eff_raw"] == rt.catalog._wh_m_screened
+        assert ep["n_eff_raw"] == 10  # 5 clean symbols -> 10 pairs
+
+
+def test_c3_uniform_cross_subspace_o1_sampling(tmp_path: Path):
+    """C3: all x sector cross-subspace sampling has exact unordered cardinality,
+    eliminates 2x overlap bias, and scales O(1) on 1000 x 1000 pools."""
+    from sift.web.mining import PairCatalog
+
+    wh_root = tmp_path / "warehouse"
+    _seed_sectored_pit_warehouse(wh_root)
+    cat = PairCatalog(warehouse_dir=wh_root, allow_synthetic_examples=False)
+
+    # Universe: 5 symbols total; technology={AAPL, MSFT} (c=2), non-tech={BAC, JPM, XOM} (3)
+    # Exact unordered pairs with at least one tech leg = C(2,2) + 3*2 = 7
+    res0, pair0 = cat.resolve_slots(
+        slot_a={"kind": "random", "subspace": "all"},
+        slot_b={"kind": "random", "subspace": "technology"},
+        scope_id="free_5y_top1k",
+        formation=60,
+        open_z=2.0,
+        close_z=0.5,
+        draw_seed=999,
+        commitment_secret=b"c3-secret",
+    )
+    assert res0.subspace_size == 7
+    assert len(pair0.params["pair"]) == 2
+
+    from types import SimpleNamespace
+
+    cat._build_warehouse_pair_input = lambda i, j, **kw: SimpleNamespace(  # type: ignore[method-assign]
+        params={"pair": sorted([cat._wh_symbols[i].upper(), cat._wh_symbols[j].upper()])}
+    )
+
+    tech_tech = 0
+    non_tech_tech = 0
+    seen_sizes: set[int] = set()
+    for seed in range(700):
+        res, pair_in = cat.resolve_slots(
+            slot_a={"kind": "random", "subspace": "all"},
+            slot_b={"kind": "random", "subspace": "technology"},
+            scope_id="free_5y_top1k",
+            formation=60,
+            open_z=2.0,
+            close_z=0.5,
+            draw_seed=seed + 1000,
+            commitment_secret=b"c3-secret",
+        )
+        seen_sizes.add(res.subspace_size)
+        pair_set = set(pair_in.params["pair"])
+        if pair_set == {"AAPL", "MSFT"}:
+            tech_tech += 1
+        else:
+            non_tech_tech += 1
+
+    assert seen_sizes == {7}
+    # Expected tech-tech fraction is 1/7 (~100/700), NOT 2/10 (~140)
+    assert 60 <= tech_tech <= 145
+    assert tech_tech + non_tech_tech == 700
+
+    # O(1) performance test on 1000 x 1000 pools (must complete far under 0.1s)
+    cat._wh_symbols = [f"S{idx:04d}" for idx in range(1000)]
+    cat._pool_for_subspace = lambda sub: (
+        list(range(1000)) if sub == "all" else list(range(500))
+    )
+    cat._build_warehouse_pair_input = lambda i, j, **kw: None  # type: ignore[method-assign]
+    t0 = time.perf_counter()
+    for seed in range(200):
+        res, _ = cat.resolve_slots(
+            slot_a={"kind": "random", "subspace": "all"},
+            slot_b={"kind": "random", "subspace": "technology"},
+            scope_id="free_5y_top1k",
+            formation=60,
+            open_z=2.0,
+            close_z=0.5,
+            draw_seed=seed,
+            commitment_secret=b"bench",
+        )
+        assert res.subspace_size == (500 * 499 // 2) + (500 * 500)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.1
+
+
+def test_h1_h2_m1_m5_sectors_and_guard_hardening(tmp_path: Path):
+    """H1/H2/M1/M5: PIT submissions.zip filtering, OverflowError guard, dot/hyphen
+    class-share resolution into universe.parquet, vintage stability, and H2 BRK.B."""
+    # M1: infinite / nan SIC values never raise OverflowError
+    for bad_sic in ("inf", "-inf", "nan", float("inf"), float("-inf")):
+        assert sector_meta.sic_to_sector_bucket(bad_sic) == sector_meta.UNCLASSIFIED_SECTOR
+
+    # H2: BRK.B allowed via strip_exchange_suffix, missing private_spec fails closed
+    brk_payload = _valid_private_payload()
+    brk_payload["private_spec"]["instruments"][0]["symbol"] = "BRK.B"
+    guard_owner_private_payload(
+        brk_payload,
+        allowed_symbols={"BRK.B.US", "MSFT.US"},
+        extra_symbols={"BRK.B", "BRK", "MSFT"},
+    )
+    with pytest.raises(ComplianceError):
+        guard_owner_private_payload({"ok": True}, allowed_symbols={"AAPL"})
+
+    # H1: submissions.zip matches BRK-B -> BRK.B, filters non-US exchanges, honors asof
+    zpath = tmp_path / "submissions.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr(
+            "CIK0001067983.json",
+            json.dumps({
+                "sic": "6331",
+                "tickers": ["BRK-B", "BRK-TSX"],
+                "exchanges": ["NYSE", "TSX"],
+                "filings": {"recent": {"filingDate": ["2019-03-01", "2024-02-01"]}},
+            }),
+        )
+        # Reused ticker: old delisted issuer active <= 2020, new IPO filed in 2023
+        zf.writestr(
+            "CIK0000001111.json",
+            json.dumps({
+                "sic": "2911",  # energy
+                "tickers": ["REUS"],
+                "exchanges": ["NYSE"],
+                "filings": {"recent": {"filingDate": ["2015-05-01", "2020-01-15"]}},
+            }),
+        )
+        zf.writestr(
+            "CIK0000002222.json",
+            json.dumps({
+                "sic": "7372",  # technology
+                "tickers": ["REUS"],
+                "exchanges": ["NASDAQ"],
+                "filings": {"recent": {"filingDate": ["2023-06-01"]}},
+            }),
+        )
+
+    df_2020 = sector_meta.build_sectors_from_submissions_zip(
+        str(zpath), exchange="US", asof="2020-12-31", symbols_filter=["BRK.B", "REUS"]
+    )
+    map_2020 = dict(zip(df_2020["symbol"], df_2020["sector"]))
+    assert map_2020 == {"BRK.B.US": "financials", "REUS.US": "energy"}
+
+    # Non-US exchange listing excluded when unfiltered
+    df_all = sector_meta.build_sectors_from_submissions_zip(str(zpath), exchange="US")
+    assert "BRK-TSX.US" not in set(df_all["symbol"])
+
+    # CLI refuses live non-PIT --source sec-edgar unless --allow-non-pit is passed
+    with pytest.raises(SystemExit):
+        sector_meta.main(["--warehouse", str(tmp_path), "--source", "sec-edgar"])
+
+    # Streaming universe.py resolves BRK.B sector from meta/sectors/US.parquet and
+    # M5 keeps warehouse_vintage_hash unchanged when meta/sectors/ updates!
+    wh_root = tmp_path / "wh_brk"
+    dates = _us_trading_dates("2022-01-03", 120)
+    asof = dates[-1].strftime("%Y-%m-%d")
+    px = np.full(len(dates), 300.0)
+    _write_eod(wh_root, "BRK.B", dates, px)
+    _write_eod(wh_root, "AAPL", dates, px * 0.5)
+    sec_df = sector_meta.build_sectors_from_submissions_zip(
+        str(zpath), exchange="US", asof=asof, symbols_filter=["BRK.B"]
+    )
+    wh.write_parquet_atomic(sec_df, sector_meta.sectors_parquet_path(str(wh_root), "US"))
+    rc = pit_universe.main(["--warehouse", str(wh_root), "--n", "10", "--asof", asof])
+    assert rc == 0
+    ranked_df = pd.read_parquet(wh_root / "universe" / f"ranked_{asof}.parquet")
+    assert dict(zip(ranked_df["symbol"], ranked_df["sector"]))["BRK.B.US"] == "financials"
+    manifest = json.loads((wh_root / "universe" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["sector_counts"]["financials"] == 1
+
+    v_before = wh.warehouse_vintage_hash(str(wh_root))
+    sec_df_updated = sec_df.copy()
+    sec_df_updated["updated_at"] = "2099-01-01T00:00:00+00:00"
+    wh.write_parquet_atomic(sec_df_updated, sector_meta.sectors_parquet_path(str(wh_root), "US"))
+    v_after = wh.warehouse_vintage_hash(str(wh_root))
+    assert v_after == v_before
+
+
+def test_h3_delisted_trailing_nan_live_z_unavailable_and_o_formation(tmp_path: Path, monkeypatch):
+    """H3: delisted/trailing-NaN leg yields live_z=None & band='unavailable' (never
+    'compressed') and runs in O(formation) without calling walk_forward_returns."""
+    from sift.engine import first_run as fr_mod
+    from sift.gauntlet import stats as gstats
+
+    wh_root = tmp_path / "wh_delist"
+    dates = _us_trading_dates("2019-01-02", 1600)
+    asof = dates[-1].strftime("%Y-%m-%d")
+    rng = np.random.Generator(np.random.PCG64(77))
+    base = np.cumsum(rng.normal(0.0, 0.01, len(dates)))
+    e = rng.normal(0.0, 1.0, len(dates))
+    s = np.zeros(len(dates))
+    for t in range(1, len(dates)):
+        s[t] = 0.70 * s[t - 1] + 10.0 * e[t]
+    _write_eod(wh_root, "AAPL", dates, 150.0 * np.exp(base))
+    # DELM is cointegrated for 1300 bars then delisted for trailing 300 bars
+    _write_eod(wh_root, "DELM", dates[:1300], 150.0 * np.exp(base[:1300] + s[:1300] / 100.0))
+    _write_eod(wh_root, "MSFT", dates, 160.0 * np.exp(base + s / 100.0))
+    assert pit_universe.main(["--warehouse", str(wh_root), "--n", "10", "--asof", asof]) == 0
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        warehouse_dir=wh_root,
+        card_secret=b"h3-secret",
+        allow_synthetic_examples=False,
+        s2_B=200,
+    )
+    with TestClient(app) as tc:
+        rt = app.state.runtime
+        # Verify compute_live_abs_z_for_pair does NOT call walk_forward_returns or pair_series
+        def _boom(*_a, **_kw):
+            raise AssertionError("O(T^2) helper must not be called")
+
+        monkeypatch.setattr(gstats, "walk_forward_returns", _boom)
+        monkeypatch.setattr(fr_mod, "pair_series", _boom)
+        assert rt.catalog.compute_live_abs_z_for_pair("AAPL", "DELM", formation=60) is None
+        live_z = rt.catalog.compute_live_abs_z_for_pair("AAPL", "MSFT", formation=60)
+        assert live_z is not None and live_z >= 0.0
+    monkeypatch.undo()
+
+    # Re-open fresh client without monkeypatch to run full gauntlet on direct AAPL<->DELM
+    app2 = create_app(
+        data_dir=tmp_path / "data",
+        warehouse_dir=wh_root,
+        card_secret=b"h3-secret",
+        allow_synthetic_examples=False,
+        s2_B=200,
+    )
+    with TestClient(app2) as tc:
+        alice = _signup(tc, "delist-spec@quant.io")
+        h = {"Authorization": f"Bearer {alice['session_token']}"}
+        r = tc.post(
+            "/api/mining/runs",
+            headers=h,
+            json={
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "DELM"},
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r.status_code == 202
+        done = _wait_run(tc, r.json()["run"]["run_id"], h)
+        r_spec = tc.get(f"/api/private/trials/{done['trial_id']}/spec", headers=h)
+        assert r_spec.status_code == 200
+        ls = r_spec.json()["private_spec"]["live_signal"]
+        assert ls["magnitude_z"] is None
+        assert ls["band"] == "unavailable"
+
+
+def test_h4_m2_m3_foreign_cache_oracle_draw_seed_and_post_guard_telemetry(
+    tmp_path: Path, monkeypatch
+):
+    """H4/M2/M3: foreign-cached run returns status='running', cached=False and
+    replays via SSE; draw_seed persisted; domain-separated HMACs & anchor
+    telemetry recorded; telemetry NOT logged if guard blocks private spec."""
+    wh_root = tmp_path / "warehouse"
+    _seed_sectored_pit_warehouse(wh_root)
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        warehouse_dir=wh_root,
+        card_secret=b"h4-m2-m3-secret",
+        allow_synthetic_examples=False,
+        s2_B=200,
+    )
+    with TestClient(app) as tc:
+        rt = app.state.runtime
+        alice = _signup(tc, "alice-h4@quant.io")
+        bob = _signup(tc, "bob-h4@quant.io")
+        h_a = {"Authorization": f"Bearer {alice['session_token']}"}
+        h_b = {"Authorization": f"Bearer {bob['session_token']}"}
+
+        # Alice runs direct AAPL <-> MSFT to completion
+        r_a = tc.post(
+            "/api/mining/runs",
+            headers=h_a,
+            json={
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "MSFT"},
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r_a.status_code == 202
+        a_done = _wait_run(tc, r_a.json()["run"]["run_id"], h_a)
+        assert a_done["verdict"] == "survivor"
+
+        # H4: Bob submits identical config -> response MUST look identical to a fresh run
+        r_b = tc.post(
+            "/api/mining/runs",
+            headers=h_b,
+            json={
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "MSFT"},
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r_b.status_code == 202
+        b_meta = r_b.json()["run"]
+        assert b_meta["status"] == "running"
+        assert b_meta["cached"] is False
+        with tc.stream("GET", b_meta["stream_url"], headers=h_b) as sse:
+            assert sse.status_code == 200
+            body = "".join(sse.iter_text())
+        assert "event: registered" in body
+        assert "event: stage" in body
+        assert "event: verdict" in body
+        assert "event: done" in body
+        b_done = _wait_run(tc, b_meta["run_id"], h_b)
+        assert b_done["status"] == "completed"
+        assert b_done["cached"] is False
+
+        # M2: Anchored run persists draw_seed + domain-separated HMAC + anchor telemetry
+        r_anc = tc.post(
+            "/api/mining/runs",
+            headers=h_b,
+            json={
+                "slot_a": {"kind": "symbol", "value": "XOM"},
+                "slot_b": {"kind": "random", "subspace": "financials"},
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r_anc.status_code == 202
+        anc_run_id = r_anc.json()["run"]["run_id"]
+        _wait_run(tc, anc_run_id, h_b)
+        row = rt.fast_call(rt.runs.get_run, anc_run_id, bob["user"]["user_id"])
+        assert row is not None and row["draw_seed"] is not None
+        evs = rt.fast_call(rt.telemetry.export_events, event_type="trial_registered")
+        anc_evs = [
+            e["payload"]
+            for e in evs
+            if e["payload"].get("trial_id") == r_anc.json()["run"]["trial_id"]
+        ]
+        assert len(anc_evs) == 1
+        assert anc_evs[0]["anchor_role"] == "slot_a"
+        assert anc_evs[0]["anchor_sector"] == "energy"
+        assert "anchor_id_hmac" in anc_evs[0]
+        raw_sha_hmac = (
+            __import__("hmac")
+            .new(b"h4-m2-m3-secret", b"XOM", __import__("hashlib").sha256)
+            .hexdigest()[:32]
+        )
+        assert anc_evs[0]["anchor_id_hmac"] != raw_sha_hmac
+
+        # M3: If guard_owner_private_payload blocks payload, private_spec_viewed is NOT logged
+        before_views = rt.fast_call(rt.telemetry.count_events, "private_spec_viewed")
+
+        def _blocked_spec(*_a, **_kw):
+            return {"ok": True, "private_spec": {"guidance": "Check AAPL"}}, frozenset({"AAPL"})
+
+        monkeypatch.setattr(rt.mining, "build_private_spec_for_card", _blocked_spec)
+        r_fail = tc.get(f"/api/private/cards/{a_done['card_id']}/spec", headers=h_a)
+        assert r_fail.status_code == 500
+        assert "no-store" in r_fail.headers.get("cache-control", "")
+        assert "AAPL" not in r_fail.text
+        after_views = rt.fast_call(rt.telemetry.count_events, "private_spec_viewed")
+        assert after_views == before_views

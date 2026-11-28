@@ -23,6 +23,8 @@ import re
 from collections.abc import Collection
 from typing import Any
 
+from data.sectors import SECTOR_BUCKETS
+from data.security_type import strip_exchange_suffix
 from sift.cards import copy as card_copy
 from sift.cards.events import FORBIDDEN_PAYLOAD_KEYS as _EVENT_FORBIDDEN_KEYS
 
@@ -86,58 +88,204 @@ _LEGAL_CLAUSE_FIELDS = frozenset({
     "privacy_note",
 })
 
-# Identifier / machine-token fields that are NOT English prose (still checked
-# for tickers, forbidden keys, and email PII — only skipped for English
-# banned-phrase substring scan so opaque hex/scope/URL tokens don't collide).
-_OPAQUE_ID_FIELDS = frozenset({
-    "user_id",
-    "session_token",
-    "run_id",
-    "trial_id",
-    "card_id",
-    "connection_id",
-    "candidate_id",
-    "scope_id",
-    "default_scope",
-    "stream_url",
-    "poll_url",
-    "config_hash",
-    "config_commitment",
-    "data_source",
-    "sector_bucket",
-    "bucket",
-    "level",
-    "content_type",
-    "encoding",
-    "tos_version",
-    "handle",
-    "source",
-    "service",
-    "family",
-    "kind",
-    "tier",
-    "decayed_from",
-    "survivor_class",
-    "verdict",
-    "status",
-    "stage",
-    "killed_at",
-    "ceremony_segment",
-    "vault_state",
-    "state",
-    "band",
-    "provenance",
-    "removed",
-    "mining_mode",
-    "subspace_filter",
-    "anchor_id_hmac",
-    "anchor_role",
-    "anchor_sector",
-    "data_vintage_hash",
-    "id",
-    "asof",
-    "mode",
-})
+# Identifier / machine-token fields that are NOT English prose. Instead of
+# blindly exempting arbitrary values from ticker scans, every field here is
+# validated strictly against either a fixed machine-enum allowlist or a strict
+# opaque-ID format regex before exempting it from warehouse-symbol substring
+# scans and English copy checks (fail-closed on any unexpected value).
+_VALID_SUBSPACE_SEGMENTS = frozenset(
+    {"all", "direct", "synthetic", "unclassified"} | set(SECTOR_BUCKETS)
+)
+
+_ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
+    "mining_mode": frozenset({"direct", "anchored", "uniform_random", "example"}),
+    "mining_modes": frozenset({"direct", "anchored", "uniform_random", "example"}),
+    "survivor_class": frozenset({
+        "none",
+        "on-watch-amber",
+        "on-watch-amber-s4-evidence",
+        "on-watch-amber-s3-evidence",
+        "validated-green",
+    }),
+    "history_status": frozenset({
+        "ok",
+        "deeper_available",
+        "insufficient",
+        "active",
+        "delisted",
+        "unknown",
+    }),
+    "verdict": frozenset({"pending", "killed", "survivor"}),
+    "status": frozenset({
+        "running",
+        "completed",
+        "failed",
+        "pending",
+        "pass",
+        "fail",
+        "ok",
+        "skipped",
+    }),
+    "s5_status": frozenset({"pending", "pass", "fail", "skipped"}),
+    "stage": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "s6"}),
+    "stages_passed": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "s6"}),
+    "killed_at": frozenset({"s0", "s1", "s2", "s3", "s4", "s5", "screen"}),
+    "ceremony_segment": frozenset({"flicker", "amber_control", "s5_validation"}),
+    "family": frozenset({"pairs", "lead_lag", "deck"}),
+    "kind": frozenset({"regular", "ghost"}),
+    "tier": frozenset({"bronze", "silver", "gold", "platinum"}),
+    "decayed_from": frozenset({"bronze", "silver", "gold", "platinum"}),
+    "vault_state": frozenset({
+        "vault",
+        "archive",
+        "pooled",
+        "unassigned",
+        "active",
+        "inactive",
+    }),
+    "state": frozenset({
+        "vault",
+        "archive",
+        "pooled",
+        "unassigned",
+        "active",
+        "inactive",
+        "pending",
+        "running",
+        "completed",
+        "failed",
+    }),
+    "band": frozenset({"compressed", "normal", "stretched", "unavailable"}),
+    "anchor_role": frozenset({"slot_a", "slot_b"}),
+    "anchor_sector": frozenset({"all", "unclassified"} | set(SECTOR_BUCKETS)),
+    "sector_bucket": frozenset(
+        {
+            "all",
+            "unclassified",
+            "cross_sectional_pairs_aggregate",
+            "diversified_multi_sector",
+            "sector_neutral_aggregate",
+        }
+        | set(SECTOR_BUCKETS)
+    ),
+    "bucket": frozenset(
+        {
+            "all",
+            "unclassified",
+            "cross_sectional_pairs_aggregate",
+            "diversified_multi_sector",
+            "sector_neutral_aggregate",
+        }
+        | set(SECTOR_BUCKETS)
+    ),
+    "provenance": frozenset({
+        "user_initiated",
+        "operator_sweep",
+        "peer_retest",
+        "system",
+        "research",
+        "synthetic",
+    }),
+    "data_source": frozenset({
+        "synthetic_example",
+        "warehouse",
+        "pit_warehouse",
+        "eodhd",
+        "eodhd_pit",
+    }),
+    "scope_id": frozenset({
+        "free_1y_top1k",
+        "free_5y_top1k",
+        "pro_full",
+        "registry_depth",
+        "research_5y_top1k",
+        "synthetic_1y",
+        "synthetic_5y",
+        "synthetic_registry_depth",
+        "horizon_5y_top1k",
+        "horizon_10y_top1k",
+        "horizon_15y_top1k",
+        "horizon_25y_top1k",
+    }),
+    "default_scope": frozenset({
+        "free_1y_top1k",
+        "free_5y_top1k",
+        "pro_full",
+        "registry_depth",
+        "research_5y_top1k",
+        "synthetic_1y",
+        "synthetic_5y",
+        "synthetic_registry_depth",
+        "horizon_5y_top1k",
+        "horizon_10y_top1k",
+        "horizon_15y_top1k",
+        "horizon_25y_top1k",
+    }),
+    "allowed_scopes": frozenset({
+        "free_1y_top1k",
+        "free_5y_top1k",
+        "pro_full",
+        "registry_depth",
+        "research_5y_top1k",
+        "synthetic_1y",
+        "synthetic_5y",
+        "synthetic_registry_depth",
+        "horizon_5y_top1k",
+        "horizon_10y_top1k",
+        "horizon_15y_top1k",
+        "horizon_25y_top1k",
+    }),
+    "id": _VALID_SUBSPACE_SEGMENTS,
+    "mode": frozenset({
+        "direct",
+        "anchored",
+        "uniform_random",
+        "example",
+        "all",
+        "symbol",
+        "random",
+        "pit_manifest",
+        "pit_parquet",
+        "eod_fallback",
+        "synthetic",
+        "none",
+    }),
+    "level": frozenset({"aggregate"}),
+    "service": frozenset({"sift-beta"}),
+    "source": frozenset({
+        "sift.cards.copy + sift.decks.copy (cards_v4_1 + decks_v4_2)",
+        "static fallback (cards_v4_1 off)",
+        "landing",
+    }),
+    "tos_version": frozenset({"beta-v1-day1"}),
+    "content_type": frozenset({"image/png", "application/json", "text/event-stream"}),
+    "encoding": frozenset({"base64", "utf-8"}),
+}
+
+_OPAQUE_ID_REGEXES: dict[str, re.Pattern[str]] = {
+    "user_id": re.compile(r"^(?:u-[0-9a-f]{4,64}|operator)$"),
+    "handle": re.compile(r"^(?:u-[0-9a-f]{4,64}|operator)$"),
+    "session_token": re.compile(r"^[A-Za-z0-9_-]{24,128}$"),
+    "run_id": re.compile(r"^run-(?:[0-9a-f]{6,48}|orphan-\d+)$"),
+    "trial_id": re.compile(r"^trial-[0-9a-z-]{1,64}$"),
+    "card_id": re.compile(r"^card-[0-9a-f]{4,64}$"),
+    "connection_id": re.compile(r"^conn-(?:v\d+-)?[0-9a-f]{6,64}$"),
+    "removed": re.compile(r"^conn-(?:v\d+-)?[0-9a-f]{6,64}$"),
+    "candidate_id": re.compile(
+        r"^(?:example-pair-[a-z0-9-]+|slot-(?:direct|anchored|uniform_random)|cand-[0-9a-f]{6,64}|wh-[0-9a-f]{6,64})$"
+    ),
+    "stream_url": re.compile(r"^/api/mining/runs/run-(?:[0-9a-f]{6,48}|orphan-\d+)/stream$"),
+    "poll_url": re.compile(r"^/api/mining/runs/run-(?:[0-9a-f]{6,48}|orphan-\d+)$"),
+    "config_hash": re.compile(r"^[0-9a-f]{16,64}$"),
+    "config_commitment": re.compile(r"^[0-9a-f]{16,64}$"),
+    "anchor_id_hmac": re.compile(r"^[0-9a-f]{16,64}$"),
+    "data_vintage_hash": re.compile(r"^(?:[0-9a-f]{16,64}|synthetic-example-v\d+)$"),
+    "asof": re.compile(r"^\d{4}-\d{2}-\d{2}$"),
+}
+
+_OPAQUE_ID_FIELDS = frozenset(
+    {"subspace_filter"} | set(_ENUM_FIELD_ALLOWLISTS) | set(_OPAQUE_ID_REGEXES)
+)
 
 # Exact keys allowed to carry base64 PNG strings (already guarded at draw time
 # inside sift/cards/render.py). Never skip arbitrary *_b64 keys or nested dicts.
@@ -180,6 +328,49 @@ def assert_no_email_pii(obj: Any, *, path: str = "$") -> None:
         )
 
 
+def _validate_subspace_filter(value: str) -> bool:
+    if value in _VALID_SUBSPACE_SEGMENTS:
+        return True
+    if "_x_" in value:
+        parts = value.split("_x_")
+        return len(parts) == 2 and all(p in _VALID_SUBSPACE_SEGMENTS for p in parts)
+    return False
+
+
+def _validate_machine_token(key_name: str | None, value: str, path: str) -> bool:
+    """Validate structured machine enums and opaque IDs fail-closed.
+
+    Returns ``True`` if `key_name` is a validated machine field (allowing callers
+    to bypass prose/warehouse-symbol substring checks that would collide with
+    lowercase tokens like ``all``, ``it``, ``on``, ``conn-...``, ``run-...``).
+    Raises :class:`ComplianceError` if a machine field contains an unexpected
+    or non-conforming token.
+    """
+    # Glossary tooltips map human terms (including "tier") to English prose —
+    # never treat glossary values as machine enum tokens.
+    if ".glossary." in path:
+        return False
+    if key_name == "subspace_filter":
+        if not _validate_subspace_filter(value):
+            raise ComplianceError(
+                f"invalid subspace_filter token at {path}", rule="invalid_machine_token"
+            )
+        return True
+    if key_name in _ENUM_FIELD_ALLOWLISTS:
+        if value not in _ENUM_FIELD_ALLOWLISTS[key_name]:
+            raise ComplianceError(
+                f"invalid enum token at {path}", rule="invalid_machine_token"
+            )
+        return True
+    if key_name in _OPAQUE_ID_REGEXES:
+        if not _OPAQUE_ID_REGEXES[key_name].match(value):
+            raise ComplianceError(
+                f"invalid opaque id token at {path}", rule="invalid_machine_token"
+            )
+        return True
+    return False
+
+
 def assert_no_tickers(
     text: str,
     *,
@@ -194,19 +385,43 @@ def assert_no_tickers(
                 f"ticker-like token detected at {path}", rule="ticker_token"
             )
     if extra_symbols:
+        # Mask sentence-initial English indefinite article "A <lowercase>" and
+        # SIFT's legal deck-grade phrase "ranked F to S" so real single-letter
+        # tickers (A, F, S) still fail closed everywhere else while mandated
+        # legal UI copy never trips the warehouse guard.
+        text_for_a: str | None = None
+        text_for_fs: str | None = None
         for sym in extra_symbols:
-            clean = sym.split(".", 1)[0].strip()
+            clean = strip_exchange_suffix(str(sym)).strip()
             if not clean:
                 continue
             if len(clean) == 1:
-                # Single-letter tickers (e.g. F, T, C, V, X): check uppercase
-                # standalone token so normal English prose isn't false-flagged.
+                upper_c = clean.upper()
+                hay = text
+                if upper_c == "A":
+                    if text_for_a is None:
+                        text_for_a = re.sub(r"(^|[.!?]\s+)A(?=\s+[a-z])", r"\1 ", text)
+                    hay = text_for_a
+                elif upper_c in ("F", "S"):
+                    if text_for_fs is None:
+                        text_for_fs = re.sub(
+                            r"\branked\s+F\s+to\s+S\b", "ranked   to  ", text
+                        )
+                    hay = text_for_fs
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(upper_c)}(?![A-Za-z0-9_])", hay):
+                    raise ComplianceError(
+                        f"warehouse symbol detected at {path}", rule="warehouse_symbol"
+                    )
+            elif len(clean) <= 3:
+                # Short 2-3 char tickers (ALL, IT, ON, DO, RUN, NOW, LOW, ...):
+                # match case-sensitively in prose so lowercase/Title-case words
+                # don't collide while uppercase tickers remain strictly blocked.
                 if re.search(rf"(?<![A-Za-z0-9_]){re.escape(clean.upper())}(?![A-Za-z0-9_])", text):
                     raise ComplianceError(
                         f"warehouse symbol detected at {path}", rule="warehouse_symbol"
                     )
             else:
-                if re.search(rf"\b{re.escape(clean)}\b", text, re.IGNORECASE):
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(clean)}(?![A-Za-z0-9_])", text, re.IGNORECASE):
                     raise ComplianceError(
                         f"warehouse symbol detected at {path}", rule="warehouse_symbol"
                     )
@@ -256,6 +471,8 @@ def guard_api_payload(
                 raise ComplianceError(
                     f"email-shaped PII detected at {cur_path}", rule="email_value"
                 )
+            if _validate_machine_token(key_name, obj, cur_path):
+                return
             assert_no_tickers(obj, path=cur_path, extra_symbols=extra_symbols)
             if key_name in _LEGAL_CLAUSE_FIELDS:
                 if key_name == "disclaimer":
@@ -344,33 +561,34 @@ def guard_owner_private_payload(
     import math as _math
 
     allowed_set = frozenset(
-        str(s).split(".", 1)[0].strip().upper()
+        strip_exchange_suffix(str(s)).strip().upper()
         for s in allowed_symbols
-        if str(s).strip()
+        if strip_exchange_suffix(str(s)).strip()
     )
 
-    if isinstance(payload, dict) and "private_spec" in payload:
-        ps = payload["private_spec"]
-        if not isinstance(ps, dict):
-            raise ComplianceError("invalid private_spec container", rule="private_spec_shape")
-        instruments = ps.get("instruments")
-        if not isinstance(instruments, list) or len(instruments) > int(max_instruments):
-            raise ComplianceError(
-                "invalid or oversized private_spec.instruments",
-                rule="private_instruments_limit",
-            )
-        wm = ps.get("watermark")
-        if not isinstance(wm, dict) or wm.get("non_shareable") is not True:
-            raise ComplianceError(
-                "private_spec must carry watermark.non_shareable=True",
-                rule="private_watermark",
-            )
-        disc = ps.get("disclaimer")
-        if not isinstance(disc, str) or "does not trade" not in disc.lower() or "private" not in disc.lower():
-            raise ComplianceError(
-                "private_spec missing private non-trading disclaimer",
-                rule="private_disclaimer",
-            )
+    if not isinstance(payload, dict) or "private_spec" not in payload:
+        raise ComplianceError("missing private_spec container", rule="missing_private_spec")
+    ps = payload["private_spec"]
+    if not isinstance(ps, dict):
+        raise ComplianceError("invalid private_spec container", rule="private_spec_shape")
+    instruments = ps.get("instruments")
+    if not isinstance(instruments, list) or len(instruments) > int(max_instruments):
+        raise ComplianceError(
+            "invalid or oversized private_spec.instruments",
+            rule="private_instruments_limit",
+        )
+    wm = ps.get("watermark")
+    if not isinstance(wm, dict) or wm.get("non_shareable") is not True:
+        raise ComplianceError(
+            "private_spec must carry watermark.non_shareable=True",
+            rule="private_watermark",
+        )
+    disc = ps.get("disclaimer")
+    if not isinstance(disc, str) or "does not trade" not in disc.lower() or "private" not in disc.lower():
+        raise ComplianceError(
+            "private_spec missing private non-trading disclaimer",
+            rule="private_disclaimer",
+        )
 
     def _walk(obj: Any, cur_path: str, key_name: str | None = None) -> None:
         if isinstance(obj, dict):
@@ -427,6 +645,8 @@ def guard_owner_private_payload(
                 raise ComplianceError(
                     f"email-shaped PII detected at {cur_path}", rule="email_value"
                 )
+            if _validate_machine_token(key_name, obj, cur_path):
+                return
             assert_no_tickers(obj, path=cur_path, extra_symbols=extra_symbols)
             if key_name in _LEGAL_CLAUSE_FIELDS:
                 if key_name == "disclaimer":

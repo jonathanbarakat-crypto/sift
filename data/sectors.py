@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import sys
 import time
 import zipfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Iterable, Optional
 
 import pandas as pd
@@ -42,8 +44,10 @@ import requests
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from data import warehouse as wh  # type: ignore
+    from data.security_type import strip_exchange_suffix  # type: ignore
 else:
     from . import warehouse as wh
+    from .security_type import strip_exchange_suffix
 
 DEFAULT_WAREHOUSE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -134,13 +138,63 @@ SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_SUBMISSION_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 
 
+_US_SEC_EXCHANGES = frozenset({
+    "",
+    "NYSE",
+    "NASDAQ",
+    "NYSE ARCA",
+    "NYSE AMERICAN",
+    "NYSE MKT",
+    "NYSE MKT LLC",
+    "AMEX",
+    "BATS",
+    "CBOE",
+    "CBOE BZX",
+    "OTC",
+    "OTCQB",
+    "OTCQX",
+    "PINK",
+    "OTCBB",
+    "OTCGREY",
+})
+
+
 def normalize_symbol_stem(symbol: str, exchange: str = "US") -> str:
-    """Normalize a symbol (e.g. 'AAPL.US' or 'aapl') to uppercase EOD stem."""
-    s = str(symbol or "").strip().upper()
-    ex_suffix = f".{exchange.upper()}"
-    if s.endswith(ex_suffix):
-        s = s[: -len(ex_suffix)]
-    return s
+    """Normalize a symbol (e.g. 'AAPL.US', 'BRK.B.US', 'aapl') to uppercase stem."""
+    return strip_exchange_suffix(str(symbol or ""), exchange=exchange).strip().upper()
+
+
+def symbol_stem_variants(symbol: str, exchange: str = "US") -> tuple[str, ...]:
+    """Return normalized symbol stem plus dot/hyphen class-share alternates."""
+    stem = normalize_symbol_stem(symbol, exchange=exchange)
+    if not stem:
+        return ()
+    out = [stem]
+    if "." in stem:
+        alt = stem.replace(".", "-")
+        if alt not in out:
+            out.append(alt)
+    if "-" in stem:
+        alt = stem.replace("-", ".")
+        if alt not in out:
+            out.append(alt)
+    return tuple(out)
+
+
+def lookup_sector(
+    sectors_by_symbol: dict[str, str] | None,
+    symbol: str,
+    exchange: str = "US",
+) -> str:
+    """Look up canonical sector handling `.` vs `-` class-share variants."""
+    if not sectors_by_symbol:
+        return UNCLASSIFIED_SECTOR
+    ex = str(exchange or "US").strip().upper()
+    raw = str(symbol or "").strip()
+    for cand in (*symbol_stem_variants(raw, exchange=ex), raw, raw.upper()):
+        if cand and cand in sectors_by_symbol:
+            return normalize_sector_bucket(sectors_by_symbol[cand])
+    return UNCLASSIFIED_SECTOR
 
 
 def normalize_sector_bucket(raw: object) -> str:
@@ -167,8 +221,11 @@ def sic_to_sector_bucket(sic: object) -> str:
         s = str(sic).strip()
         if not s:
             return UNCLASSIFIED_SECTOR
-        code = int(float(s))
-    except (TypeError, ValueError):
+        val = float(s)
+        if not math.isfinite(val):
+            return UNCLASSIFIED_SECTOR
+        code = int(val)
+    except (TypeError, ValueError, OverflowError):
         return UNCLASSIFIED_SECTOR
     if code <= 0 or code > 9999:
         return UNCLASSIFIED_SECTOR
@@ -289,23 +346,53 @@ def load_sector_map(root: str, exchange: str = "US") -> dict[str, str]:
     return out
 
 
+def _extract_filing_dates(doc: dict) -> list[str]:
+    filings = doc.get("filings")
+    if not isinstance(filings, dict):
+        return []
+    recent = filings.get("recent")
+    if not isinstance(recent, dict):
+        return []
+    raw_dates = recent.get("filingDate") or []
+    out: list[str] = []
+    for d in raw_dates:
+        s = str(d or "").strip()[:10]
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            out.append(s)
+    return out
+
+
 def build_sectors_from_submissions_zip(
     zip_path: str,
     *,
     exchange: str = "US",
+    asof: str | None = None,
     symbols_filter: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
     """Parse SEC EDGAR bulk `submissions.zip` into canonical sector rows.
 
     Covers both active and delisted US issuers in one offline archive pass.
+    Matches EODHD dot class-shares (`BRK.B`) against SEC hyphenated tickers
+    (`BRK-B`), filters non-US issuer exchange entries when `exchange == "US"`,
+    and resolves reused tickers against `asof` filing dates when supplied.
     """
-    allow = (
-        {normalize_symbol_stem(s, exchange=exchange) for s in symbols_filter}
-        if symbols_filter is not None
-        else None
-    )
+    ex_u = exchange.upper()
+    asof_str: str | None = None
+    if asof is not None and str(asof).strip():
+        asof_str = date.fromisoformat(str(asof).strip()[:10]).isoformat()
+
+    allow_by_variant: dict[str, str] | None = None
+    if symbols_filter is not None:
+        allow_by_variant = {}
+        for raw_sym in symbols_filter:
+            target = normalize_symbol_stem(raw_sym, exchange=ex_u)
+            if not target:
+                continue
+            for var in symbol_stem_variants(raw_sym, exchange=ex_u):
+                allow_by_variant.setdefault(var, target)
+
     now_iso = datetime.now(timezone.utc).isoformat()
-    by_sym: dict[str, dict] = {}
+    by_sym: dict[str, tuple[tuple[str, int], dict]] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
         for name in sorted(zf.namelist()):
             if not name.endswith(".json") or "-submissions-" in name:
@@ -314,34 +401,66 @@ def build_sectors_from_submissions_zip(
                 doc = json.loads(zf.read(name).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
                 continue
-            sic_raw = doc.get("sic")
+            if not isinstance(doc, dict):
+                continue
             tickers = doc.get("tickers") or []
             if not tickers:
                 continue
+            filing_dates = _extract_filing_dates(doc)
+            if asof_str is not None and filing_dates:
+                prior = [d for d in filing_dates if d <= asof_str]
+                if not prior:
+                    # Issuer had not yet filed as of `asof` -> exclude from PIT map.
+                    continue
+                latest_filing = max(prior)
+            elif filing_dates:
+                latest_filing = max(filing_dates)
+            else:
+                latest_filing = ""
+
+            exchanges = doc.get("exchanges") or []
+            sic_raw = doc.get("sic")
             sector = sic_to_sector_bucket(sic_raw)
             sic_str = str(sic_raw).strip() if sic_raw is not None else ""
-            for tk in tickers:
-                stem = normalize_symbol_stem(tk, exchange=exchange)
-                if not stem:
+            cand_rank = (latest_filing, 1 if sector != UNCLASSIFIED_SECTOR else 0)
+
+            for idx, tk in enumerate(tickers):
+                if ex_u == "US" and idx < len(exchanges):
+                    tk_ex = str(exchanges[idx] or "").strip().upper()
+                    if tk_ex and tk_ex not in _US_SEC_EXCHANGES:
+                        continue
+                variants = symbol_stem_variants(tk, exchange=ex_u)
+                if not variants:
                     continue
-                if allow is not None and stem not in allow:
-                    continue
+                if allow_by_variant is not None:
+                    matched_stem = next(
+                        (allow_by_variant[v] for v in variants if v in allow_by_variant),
+                        None,
+                    )
+                    if matched_stem is None:
+                        continue
+                    stem = matched_stem
+                else:
+                    # Canonicalize single-letter class-share hyphens (BRK-B -> BRK.B)
+                    stem = re.sub(r"^([A-Z0-9]+)-([A-Z])$", r"\1.\2", variants[0])
+
                 prev = by_sym.get(stem)
-                # Prefer classified over unclassified when multiple filings share a ticker.
-                if prev is None or (
-                    prev["sector"] == UNCLASSIFIED_SECTOR and sector != UNCLASSIFIED_SECTOR
-                ):
-                    by_sym[stem] = {
-                        "symbol": f"{stem}.{exchange.upper()}",
-                        "exchange": exchange.upper(),
-                        "sector": sector,
-                        "sic": sic_str,
-                        "source": "sec_edgar_submissions_zip",
-                        "updated_at": now_iso,
-                    }
+                if prev is None or cand_rank > prev[0]:
+                    by_sym[stem] = (
+                        cand_rank,
+                        {
+                            "symbol": f"{stem}.{ex_u}",
+                            "exchange": ex_u,
+                            "sector": sector,
+                            "sic": sic_str,
+                            "source": "sec_edgar_submissions_zip",
+                            "updated_at": now_iso,
+                        },
+                    )
     if not by_sym:
         return pd.DataFrame(columns=SECTOR_COLUMNS)
-    df = pd.DataFrame(by_sym.values()).sort_values("symbol").reset_index(drop=True)
+    rows = [entry[1] for entry in by_sym.values()]
+    df = pd.DataFrame(rows).sort_values("symbol").reset_index(drop=True)
     return df[SECTOR_COLUMNS]
 
 
@@ -482,11 +601,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exchange", default="US")
     ap.add_argument(
         "--source",
-        choices=("sec-edgar", "submissions-zip", "csv"),
-        default="sec-edgar",
+        choices=("submissions-zip", "csv", "sec-edgar"),
+        default="submissions-zip",
     )
     ap.add_argument("--submissions-zip", default=None, help="Path to SEC EDGAR submissions.zip")
+    ap.add_argument(
+        "--asof",
+        default=None,
+        help="Optional PIT as-of date (YYYY-MM-DD) for SEC EDGAR filing-date matching",
+    )
     ap.add_argument("--from-csv", default=None, help="Path to CSV with symbol + (sector|sic)")
+    ap.add_argument(
+        "--allow-non-pit",
+        action="store_true",
+        help="Explicitly allow non-PIT live SEC EDGAR API (omits delisted issuers)",
+    )
     ap.add_argument(
         "--user-agent",
         default=os.environ.get("SEC_EDGAR_USER_AGENT", ""),
@@ -505,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
         df = build_sectors_from_submissions_zip(
             args.submissions_zip,
             exchange=ex,
+            asof=args.asof,
             symbols_filter=wh_syms or None,
         )
     elif args.from_csv or args.source == "csv":
@@ -512,6 +642,12 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--from-csv is required when --source=csv")
         df = build_sectors_from_csv(args.from_csv, exchange=ex)
     else:
+        if not args.allow_non_pit:
+            ap.error(
+                "Refusing non-PIT --source sec-edgar without --allow-non-pit "
+                "(live SEC company_tickers.json omits delisted issuers). "
+                "Use --submissions-zip for PIT sector metadata."
+            )
         df = fetch_sec_edgar_sectors(
             wh_syms or None,
             user_agent=args.user_agent,

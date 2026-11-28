@@ -91,6 +91,7 @@ from sift.web.mining import (
     MiningManager,
     MiningStore,
     PairCatalog,
+    _CachedReplay,
     _safe_verdict_copy,
     _stage_to_public,
 )
@@ -598,6 +599,14 @@ def create_app(
     )
     app.state.runtime = runtime
 
+    @app.middleware("http")
+    async def _private_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/private/"):
+            for hk, hv in _PRIVATE_HEADERS.items():
+                response.headers[hk] = hv
+        return response
+
     # Centralized compliance-guarded exception handlers (zero unguarded detail leaks).
     @app.exception_handler(HTTPException)
     async def _http_exc_handler(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -973,20 +982,22 @@ def create_app(
             )
 
         try:
-            run_meta, pair_in = await runtime.aengine(_prepare)
+            run_meta, work = await runtime.aengine(_prepare)
         except (MiningError, ValueError, TypeError) as exc:
             code = exc.status_code if isinstance(exc, MiningError) else 400
             msg = str(exc) if isinstance(exc, MiningError) else "Invalid mining configuration."
             return _json({"ok": False, "error": msg}, status_code=code)
 
-        if pair_in is not None:
+        if isinstance(work, _CachedReplay):
+            runtime.engine_submit(runtime.mining.replay_cached_run, work)
+        elif work is not None:
             runtime.engine_submit(
                 runtime.mining.execute_run,
                 run_id=run_meta["run_id"],
                 user_id=user.user_id,
                 trial_id=run_meta["trial_id"],
                 scope_id=run_meta["scope_id"],
-                pair_in=pair_in,
+                pair_in=work,
             )
 
         return _json({"ok": True, "run": run_meta}, status_code=202)
@@ -1287,29 +1298,23 @@ def create_app(
             )
         except MiningError as exc:
             return _json({"ok": False, "error": str(exc)}, status_code=exc.status_code)
-        except CardError as exc:
-            msg = str(exc)
-            if "belongs to" in msg or "non-transferable" in msg:
-                return _json(
-                    {
-                        "ok": False,
-                        "error": "Card does not belong to this account (non-transferable).",
-                    },
-                    status_code=403,
-                )
+        except CardError:
+            # Uniform 404 (eliminates foreign card_id existence oracle).
             return _json({"ok": False, "error": "Card not found."}, status_code=404)
 
-        ps = payload.get("private_spec") or {}
-        await runtime.afast(
-            runtime.telemetry.record,
-            "private_spec_viewed",
-            {
-                "card_id": str(ps.get("card_id") or card_id),
-                "trial_id": str(ps.get("trial_id") or ""),
-            },
-            user_id=user.user_id,
-        )
-        return _private_json(payload, allowed_symbols=allowed)
+        resp = _private_json(payload, allowed_symbols=allowed)
+        if resp.status_code == 200:
+            ps = payload.get("private_spec") or {}
+            await runtime.afast(
+                runtime.telemetry.record,
+                "private_spec_viewed",
+                {
+                    "card_id": str(ps.get("card_id") or card_id),
+                    "trial_id": str(ps.get("trial_id") or ""),
+                },
+                user_id=user.user_id,
+            )
+        return resp
 
     @app.get("/api/private/trials/{trial_id}/spec")
     async def api_private_trial_spec(trial_id: str, request: Request) -> JSONResponse:
@@ -1327,17 +1332,19 @@ def create_app(
         except MiningError as exc:
             return _json({"ok": False, "error": str(exc)}, status_code=exc.status_code)
 
-        ps = payload.get("private_spec") or {}
-        await runtime.afast(
-            runtime.telemetry.record,
-            "private_spec_viewed",
-            {
-                "card_id": ps.get("card_id"),
-                "trial_id": str(ps.get("trial_id") or trial_id),
-            },
-            user_id=user.user_id,
-        )
-        return _private_json(payload, allowed_symbols=allowed)
+        resp = _private_json(payload, allowed_symbols=allowed)
+        if resp.status_code == 200:
+            ps = payload.get("private_spec") or {}
+            await runtime.afast(
+                runtime.telemetry.record,
+                "private_spec_viewed",
+                {
+                    "card_id": ps.get("card_id"),
+                    "trial_id": str(ps.get("trial_id") or trial_id),
+                },
+                user_id=user.user_id,
+            )
+        return resp
 
     # =========================================================================
     # Vault & Saved Connections (`connection_saved`)
