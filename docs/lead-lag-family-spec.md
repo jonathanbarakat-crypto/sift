@@ -23,26 +23,24 @@ Canonical pre-registration spec: `sift-research/main:docs/lead-lag-family-spec.m
 ## 2. Statistical Controls & Gauntlet Gates
 
 - **Confounder controls (strictly inside each window, zero look-ahead):**
-  1. Cross-sectional demeaning against equal-weight active PIT mean return `r_M,t`.
-  2. Leader AR(1) pre-whitening on non-overlapping lag `R_A,t-W^(W)` → innovation `x_t`.
-  3. Follower own-lag control `b_t = R_B,t^(W)` in `y_{t+1}^(H) = alpha + gamma * x_t + phi * b_t + eps`.
-  4. In-window Berger (1982) Intersection-Union Test combining causal Granger prediction (`y_pred`) and contemporaneous-orthogonalized structural transmission (`y_struct = y_pred - beta0_hat * R_{A,t+1..t+H}^(H)`) strictly inside estimation/formation windows (OOS remains 100% causal), eliminating both `F-LEADLAG-CONTEMP` and reverse-direction collider bias without multiplicity inflation.
+  1. Point-in-time leave-two-out cross-sectional demeaning against equal-weight active PIT mean return `r_M,t` on the aligned calendar grid (`NaN` whenever active breadth `N_t < 10`).
+  2. Leader daily AR(1) pre-whitening aggregated over horizon `W` (`u_{A,t} = r_{A,t} - phi_hat_A r_{A,t-1}`, `x_t = sum_{k=0}^{W-1} u_{A,t-k}`).
+  3. Follower own-lag control `b_t = R_B,t^(W)` (and `r_{B,t}` for `W > 1`).
+  4. In-window Berger (1982) Intersection-Union Test combining causal Granger prediction (`Z_pred`) and one-step FWL contemporaneous-controlled structural transmission (`Z_struct = [Z_pred, r_{A,t+1}, ..., r_{A,t+H}]`) strictly inside estimation/formation windows (OOS remains 100% causal), eliminating both `F-LEADLAG-CONTEMP` across all `W` and two-step generated-regressor SE bias without multiplicity inflation.
 - **S0:** 5 pre-registered synthetic fixtures (`F-LEADLAG`, `F-LEADLAG-CONTEMP`,
   `F-LEADLAG-REGIME`, `F-LEADLAG-DELIST`, `F-LEADLAG-NULL`) + real-data finite-bar,
-  non-degenerate variance (`sigma > 1e-8`), and stale-quote (`< 0.25`) sanity gate.
+  non-degenerate variance (`sigma > 1e-8`), and stale-quote (`< 0.25`) sanity gate;
+  `s0.detail` records only non-directional allowlisted sanity fields.
 - **S1:** Newey–West HAC `|t_HAC(gamma_hat)| >= 2.0` (`lag = max(H - 1, nw_lag(T))`).
-- **S2:** Block-permutation null (`B = 1000`, `PCG64`, block `b = max(5, ceil(T^(1/3)))`)
-  permuting pre-whitened leader innovation `x_t` while holding follower `y` and `b_t` fixed;
-  pass iff `p_perm <= 0.05`.
-- **S4 (scored, market-neutralized follower return gating):** Non-overlapping OOS walk-forward;
+- **S2 & Bronze anti-flood floor (Owner Decision #5):** Exact Berger IUT block-permutation null (`B = 1000`, `PCG64`, block `b = max(5, ceil(T^(1/3)))`) permuting pre-whitened leader innovation `x_t` while holding follower `y` and `Z_pred`/`Z_struct` fixed, computing separate marginal p-values `max(p_perm_pred, p_perm_struct)` (and `1.0` when slopes disagree); stage pass requires `p_perm <= 0.05`. Because `lead_lag` uses the same `|t_HAC(gamma_hat)|` at S1 and S2, minting a Bronze card additionally requires `p_perm <= 0.01` AND OOS `net SR_ann > 0` at S4; otherwise the trial is killed at `bronze_floor_not_met` (counted in the multiplicity ledger with zero card minted).
+- **S4 (scored, market-neutralized follower return gating):** Continuous-position walk-forward OOS slice `net[formation:]` (no warmup zeros or block-boundary drops);
   primary return `p_k * r_tilde_{B,k+1}` with follower Roll half-spread (`>= 1.0` bps floor,
   `100.0` bps conservative fallback) + `1.0` bps market-hedge leg floor; HAC `t_stat_sharpe_hac`
-  and `T_eff = effective_sample_size` (`net SR > 0`, `|t_net| >= tau_cal(scope)`,
+  at `lag = max(H - 1, nw_lag(T))` and `T_eff = min(effective_sample_size, T)` (`net SR > 0`, `|t_net| >= tau_cal(scope)`,
   `MinTRL <= T_eff`).
-- **S3:** Mint-time admission gate `DSR >= 0.95` + `BH-FDR q = 0.10` strictly within
-  `("lead_lag", scope_id)` using frozen A.3 `n_eff`.
+- **S3:** Mint-time admission gate `DSR >= 0.95` (excluding trial's own S2 p-value from BH-FDR double-counting) + `BH-FDR q = 0.10` strictly within `("lead_lag", scope_id)` using frozen A.3 `n_eff`.
 - **S5 (automatic, full strength):** Re-runs S2, S4 (HAC), CSCV PBO (`S=16` over 9-point
-  `S5_VARIANT_GRID_LEAD_LAG`), and S3 at `registry_depth` (`T = 4032`, delist-masked,
+  `S5_VARIANT_GRID_LEAD_LAG`, trimming `max(formation)` warmup bars and strictly excluding any 252-bar frozen holdout), and S3 at `registry_depth` (`T = 4032`, delist-masked,
   `|t_net| >= 3.0`, `PBO <= 0.5`).
 
 ## 3. Compliance & Kill-Switch

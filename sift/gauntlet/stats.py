@@ -974,24 +974,14 @@ def cscv_pbo(
 
     `returns_matrix` is (T, N) strategy return series (one column per
     configuration). Split the T bars into S=2*K contiguous blocks; for each
-    of the C(S, K) combinations, pick the IS winner on the K training blocks
-    and rank it OOS on the complementary K blocks; lambda = logit of the
-    OOS rank (rank 0 = best); PBO = P(lambda >= 0) estimated by the
-    fraction of combinations where the IS winner's OOS rank is in the
-    BOTTOM half (lambda >= 0 means the IS winner underperforms the OOS
-    median — the overfitting signature).
+    of the C(S, K) combinations, rank configurations on the K training blocks
+    and OOS on the complementary K blocks using realized Sharpe ratio (mean /
+    std, with flat-return fallback); use mid-rank tie handling and symmetric
+    Bailey et al. (2016/17) logit ``log((rank + 0.5) / (N - rank - 0.5))``
+    for 0-based ``rank``. PBO = P(lambda >= 0).
 
-    Sign convention (soundness #2): the comparison is ``lambda >= 0``.
-    The previous ``lambda <= 0`` returned 1 - PBO (a dominant config,
-    true PBO = 0, returned 1.0). Boundary convention: lambda == 0 (IS
-    winner at exactly the OOS median, rank == N/2) counts as OVERFIT
-    (PBO side), matching Bailey et al.'s P(lambda <= 0) on the negated
-    logit with the +0.5 smoothing.
-
-    Returns None when the CSCV design is undefined (N < 2 configurations
-    or T < S blocks): CSCV on a single configuration is meaningless, and
-    silently returning 0.0 would advertise protection that was never
-    computed. Callers must treat None as "not computed" (fail closed).
+    Returns None when the CSCV design is undefined (N < 2, T < S, or non-finite
+    cells inside the S*b blocks): callers fail closed.
     """
     R = np.asarray(returns_matrix, float)
     if R.ndim != 2:
@@ -1000,23 +990,39 @@ def cscv_pbo(
     if T < S or N < 2:
         return None
     b = T // S
-    blocks = R[: b * S].reshape(S, b, N).sum(axis=1)  # (S, N) block returns
+    R_use = R[: b * S]
+    if not np.all(np.isfinite(R_use)):
+        return None
+    blocks_3d = R_use.reshape(S, b, N)
+    s1 = blocks_3d.sum(axis=1)                # (S, N) block sums
+    s2 = (blocks_3d * blocks_3d).sum(axis=1)  # (S, N) block sum-of-squares
     K = S // 2
-    idx = np.arange(S)
-    # enumerate combinations deterministically
+    M = K * b
+
+    def _subset_sharpe(indices: list[int] | tuple[int, ...]) -> np.ndarray:
+        sum1 = s1[list(indices)].sum(axis=0)
+        mean = sum1 / M
+        if M < 2:
+            return mean
+        sum2 = s2[list(indices)].sum(axis=0)
+        var = np.maximum((sum2 - (sum1 * sum1) / M) / (M - 1.0), 0.0)
+        std = np.sqrt(var)
+        return np.divide(mean, std, out=mean.copy(), where=(std > 1e-12))
+
+    idx = list(range(S))
     from itertools import combinations
     combos = []
-    for train in combinations(range(S), K):
-        train = np.array(train)
-        test = np.array([i for i in idx if i not in train])
-        is_ret = blocks[train].sum(axis=0)
-        winner = int(np.argmax(is_ret))
-        oos = blocks[test].sum(axis=0)
-        # rank of the IS winner among ALL configs OOS (0 = best). Compared
-        # with a strict > on float sums, so a genuine tie is NOT counted as
-        # "beaten" — the +0.5 smoothing in lambda then places the boundary.
-        rank = int(np.sum(oos > oos[winner]))
-        lam = math.log((rank + 0.5) / (N - rank + 0.5)) if 0 <= rank < N else 0.0
+    for train in combinations(idx, K):
+        train_set = set(train)
+        test = [i for i in idx if i not in train_set]
+        is_sr = _subset_sharpe(train)
+        winner = int(np.argmax(is_sr))
+        oos_sr = _subset_sharpe(test)
+        oos_w = oos_sr[winner]
+        n_better = int(np.sum(oos_sr > oos_w))
+        n_tied = int(np.sum(oos_sr == oos_w))
+        rank = n_better + 0.5 * (n_tied - 1)
+        lam = math.log((rank + 0.5) / (N - rank - 0.5))
         combos.append(lam)
     if not combos:
         return None

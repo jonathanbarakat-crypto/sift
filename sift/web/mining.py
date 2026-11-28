@@ -76,6 +76,7 @@ LEAD_LAG_ALLOWED_OPEN_Z = cfg.LEAD_LAG_OPEN_Z
 MINING_MODES = ("direct", "anchored", "uniform_random")
 HOLDOUT_BARS = cfg.BARS_PER_YEAR  # 252-bar frozen holdout (soundness #10)
 REGISTRY_DEPTH_BARS = cfg.scope_T("registry_depth")  # 4032 bars
+MIN_MARKET_BREADTH = 10  # minimum other active names for leave-two-out PIT market return
 
 MAX_CACHED_CHANNELS = 128
 MAX_CACHED_LIVE_Z = 512
@@ -724,12 +725,13 @@ def _lead_lag_holdout_baseline(
         open_z=float(open_z),
         step=cfg.LEAD_LAG_STEP,
     )
-    net = wf["net"]
+    net = wf["net_oos"]
     net = net[np.isfinite(net)]
     if net.size < 2:
         return None
     sr_ann = stats.sharpe_ratio(net)
-    t_net = float(stats.t_stat_sharpe_hac(net)["t"])
+    hac_lag = max(int(lag_bars) - 1, stats.nw_lag(net.size))
+    t_net = float(stats.t_stat_sharpe_hac(net, lag=hac_lag)["t"])
     return {
         "t_net": round(float(t_net), 4),
         "sr_ann": round(float(sr_ann), 4),
@@ -842,6 +844,9 @@ class PairCatalog:
         self._wh_panel_corr: np.ndarray | None = None
         self._wh_demeaned_panel_corr: np.ndarray | None = None
         self._wh_market_returns: np.ndarray | None = None
+        self._wh_full_rets: np.ndarray | None = None
+        self._wh_mkt_sum: np.ndarray | None = None
+        self._wh_mkt_count: np.ndarray | None = None
         self._wh_m_screened: int = 1
         self._wh_m_screened_directed: int = 1
         self._wh_holdout_start: int | None = None
@@ -946,18 +951,21 @@ class PairCatalog:
         self._wh_quarantined_excluded = resolved.quarantined_excluded
         self._wh_pit_listed_count = resolved.pit_listed_count
 
-        # Equal-weight active PIT daily log-return r_M,t across full panel
-        # (used by lead_lag for point-in-time cross-sectional demeaning).
+        # Equal-weight active PIT daily log-return r_M,t across aligned calendar panel
+        # (used by lead_lag for leave-two-out PIT cross-sectional demeaning).
         with np.errstate(divide="ignore", invalid="ignore"):
             full_log_p = np.where(prices > 0.0, np.log(prices), np.nan)
         full_rets = np.full(prices.shape, np.nan, dtype=float)
         full_rets[1:] = np.diff(full_log_p, axis=0)
+        fin_mask = np.isfinite(full_rets)
+        mkt_sum = np.where(fin_mask, full_rets, 0.0).sum(axis=1)
+        mkt_cnt = fin_mask.sum(axis=1)
         mkt = np.full(prices.shape[0], np.nan, dtype=float)
-        for t_idx in range(1, prices.shape[0]):
-            row_r = full_rets[t_idx]
-            fin = row_r[np.isfinite(row_r)]
-            if fin.size > 0:
-                mkt[t_idx] = float(np.mean(fin))
+        ok_mkt = mkt_cnt >= MIN_MARKET_BREADTH
+        mkt[ok_mkt] = mkt_sum[ok_mkt] / mkt_cnt[ok_mkt]
+        self._wh_full_rets = full_rets
+        self._wh_mkt_sum = mkt_sum
+        self._wh_mkt_count = mkt_cnt
         self._wh_market_returns = mkt
 
         # Lock the trailing 252 bars out of correlation-panel estimation
@@ -1364,6 +1372,36 @@ class PairCatalog:
         z = abs(float((spread[-1] - float(np.mean(spread))) / sd))
         return round(z, 4) if math.isfinite(z) else None
 
+    def _leave_two_out_market_returns(
+        self,
+        ia: int,
+        ib: int,
+        *,
+        min_active: int = MIN_MARKET_BREADTH,
+    ) -> np.ndarray | None:
+        """Compute equal-weight PIT market returns excluding legs `ia` and `ib`.
+
+        Returns NaN on any bar where fewer than `min_active` other names have
+        finite returns (prevents own-leg contamination and low-breadth leakage).
+        """
+        if (
+            self._wh_full_rets is None
+            or self._wh_mkt_sum is None
+            or self._wh_mkt_count is None
+        ):
+            return None
+        s = self._wh_mkt_sum.astype(float, copy=True)
+        c = self._wh_mkt_count.astype(np.int64, copy=True)
+        for idx in (ia, ib):
+            col = self._wh_full_rets[:, idx]
+            fin = np.isfinite(col)
+            s[fin] -= col[fin]
+            c[fin] -= 1
+        out = np.full(s.shape[0], np.nan, dtype=float)
+        ok = c >= int(min_active)
+        out[ok] = s[ok] / c[ok]
+        return out
+
     def compute_live_abs_z_for_lead_lag(
         self,
         leader: str,
@@ -1373,24 +1411,44 @@ class PairCatalog:
         formation: int = cfg.LEAD_LAG_DEFAULT_FORMATION,
     ) -> float | None:
         """Compute current magnitude-only |z_k| of pre-whitened leader innovation
-        for a directed warehouse `lead_lag` pair (never signed, never slope)."""
+        for a directed warehouse `lead_lag` pair (never signed, never slope).
+
+        Operates strictly on the trailing calendar slice without compacting
+        trailing NaNs, so delisted legs or low-breadth bars return None.
+        """
         if not self.has_warehouse or self._wh_prices is None:
             return None
-        ia = self._wh_symbol_idx.get(leader.upper())
-        ib = self._wh_symbol_idx.get(follower.upper())
+        ia = next(
+            (
+                self._wh_symbol_idx[v]
+                for v in sector_meta.symbol_stem_variants(leader, exchange="US")
+                if v in self._wh_symbol_idx
+            ),
+            None,
+        )
+        ib = next(
+            (
+                self._wh_symbol_idx[v]
+                for v in sector_meta.symbol_stem_variants(follower, exchange="US")
+                if v in self._wh_symbol_idx
+            ),
+            None,
+        )
         if ia is None or ib is None or ia == ib:
             return None
-        pair = self._wh_prices[:, [ia, ib]]
-        valid_mask = np.all(np.isfinite(pair), axis=1)
-        valid_pair = pair[valid_mask]
-        rm = (
-            self._wh_market_returns[valid_mask]
-            if self._wh_market_returns is not None
-            else None
-        )
+        win = max(int(formation) + int(lag_bars) + 5, 2 * int(lag_bars) + 10)
+        if self._wh_prices.shape[0] < win:
+            return None
+        tail = self._wh_prices[-win:, [ia, ib]]
+        if not np.all(np.isfinite(tail[-max(int(lag_bars) + 2, 3) :])) or np.any(
+            tail[-max(int(lag_bars) + 2, 3) :] <= 0.0
+        ):
+            return None
+        rm_all = self._leave_two_out_market_returns(ia, ib)
+        tail_rm = rm_all[-win:] if rm_all is not None else None
         val = ll.latest_lead_lag_abs_z(
-            valid_pair,
-            market_returns=rm,
+            tail,
+            market_returns=tail_rm,
             lag_bars=int(lag_bars),
             formation=int(formation),
         )
@@ -1450,9 +1508,10 @@ class PairCatalog:
             scope_pair, open_z=open_z, close_z=close_z
         )["gross"][formation:]
 
-        # S5 requires genuine full registry_depth history (>= 4032 bars).
-        # Never run S5's 3.0 hurdle on a 5y+1-bar window!
-        has_full_depth = full_pair.shape[0] >= REGISTRY_DEPTH_BARS
+        # S5 requires genuine full registry_depth history (>= 4032 discovery bars)
+        # and must NEVER receive frozen holdout bars (soundness #10).
+        has_full_depth = disc_full.shape[0] >= REGISTRY_DEPTH_BARS
+        disc_delist = np.minimum(pair_delist, disc_full.shape[0])
         params: dict[str, Any] = {
             "pair": [si.upper(), sj.upper()],
             "formation": formation,
@@ -1475,9 +1534,9 @@ class PairCatalog:
             excess_returns=excess,
             perm_series=ps["spread_returns"],
             prices=scope_pair,
-            full_prices=full_pair if has_full_depth else None,
-            full_spread_returns=_spread_returns(full_pair) if has_full_depth else None,
-            delist_idx=pair_delist if has_full_depth else None,
+            full_prices=disc_full if has_full_depth else None,
+            full_spread_returns=_spread_returns(disc_full) if has_full_depth else None,
+            delist_idx=disc_delist if has_full_depth else None,
             holdout_baseline=holdout_baseline,
             panel_corr=self._wh_panel_corr,
             m_screened=self._wh_m_screened,
@@ -1504,7 +1563,7 @@ class PairCatalog:
         W = int(lag_bars)
         s_lead, s_foll = self._wh_symbols[leader_idx], self._wh_symbols[follower_idx]
         full_pair = self._wh_prices[:, [leader_idx, follower_idx]]
-        full_rm = self._wh_market_returns
+        full_rm = self._leave_two_out_market_returns(leader_idx, follower_idx)
         pair_delist = np.array(
             [self._wh_delist_idx[leader_idx], self._wh_delist_idx[follower_idx]],
             dtype=int,
@@ -1519,34 +1578,33 @@ class PairCatalog:
             holdout_rm_raw = (
                 full_rm[self._wh_holdout_start:] if full_rm is not None else None
             )
-            h_mask = np.all(np.isfinite(holdout_slice), axis=1)
-            finite_h = holdout_slice[h_mask]
-            finite_h_rm = holdout_rm_raw[h_mask] if holdout_rm_raw is not None else None
-            holdout_baseline = _lead_lag_holdout_baseline(
-                finite_h,
-                finite_h_rm,
-                lag_bars=W,
-                formation=formation,
-                open_z=open_z,
-                holdout_bars=HOLDOUT_BARS,
-                holdout_start_bar=int(self._wh_holdout_start),
-            )
+            h_valid = int(np.all(np.isfinite(holdout_slice), axis=1).sum())
+            if h_valid >= max(W + 10, 20):
+                holdout_baseline = _lead_lag_holdout_baseline(
+                    holdout_slice,
+                    holdout_rm_raw,
+                    lag_bars=W,
+                    formation=formation,
+                    open_z=open_z,
+                    holdout_bars=HOLDOUT_BARS,
+                    holdout_start_bar=int(self._wh_holdout_start),
+                )
             holdout_used = HOLDOUT_BARS
         else:
             disc_full = full_pair
             disc_rm = full_rm
             holdout_used = 0
 
-        valid_mask = np.all(np.isfinite(disc_full), axis=1)
-        valid_disc = disc_full[valid_mask]
-        if valid_disc.shape[0] < required_bars:
+        # Preserve calendar alignment (never squeeze/splice returns across NaN gaps).
+        valid_idx = np.flatnonzero(np.all(np.isfinite(disc_full), axis=1))
+        if valid_idx.size < required_bars:
             raise MiningError(
                 "Insufficient warehouse history for the requested scope.", 400
             )
-        scope_pair = valid_disc[-required_bars:]
-        scope_rm = (
-            disc_rm[valid_mask][-required_bars:] if disc_rm is not None else None
-        )
+        lo_cal = int(valid_idx[-required_bars])
+        hi_cal = int(valid_idx[-1]) + 1
+        scope_pair = disc_full[lo_cal:hi_cal]
+        scope_rm = disc_rm[lo_cal:hi_cal] if disc_rm is not None else None
 
         has_full_depth = disc_full.shape[0] >= REGISTRY_DEPTH_BARS
         disc_delist = np.minimum(pair_delist, disc_full.shape[0])
@@ -1564,8 +1622,8 @@ class PairCatalog:
         if holdout_used > 0:
             params["holdout_bars"] = holdout_used
 
-        abs_z = ll.latest_lead_lag_abs_z(
-            scope_pair, market_returns=scope_rm, lag_bars=W, formation=formation
+        abs_z = self.compute_live_abs_z_for_lead_lag(
+            s_lead, s_foll, lag_bars=W, formation=formation
         )
         empty = np.zeros(0, dtype=float)
         return _PairInput(
@@ -1695,7 +1753,13 @@ def _safe_verdict_copy(
         )
     except card_copy.CopyError:
         if verdict == "killed":
-            stage = (killed_at or "screen").upper()
+            raw_stage = (killed_at or "screen").strip()
+            if raw_stage == "bronze_floor_not_met":
+                return (
+                    "Killed at the bronze floor — this is the product working. "
+                    "Most candidates do not clear the pre-registered floor."
+                )
+            stage = raw_stage.upper()
             return (
                 f"Killed at stage {stage} — this is the product working. "
                 "Most candidates do not survive the pre-registered stress test."
@@ -2044,7 +2108,7 @@ class MiningManager:
     def validate_config(
         self,
         *,
-        family: str = "pairs",
+        family: str | None = None,
         candidate_id: str | None = None,
         example: bool = False,
         slot_a: dict[str, Any] | None = None,
@@ -2056,9 +2120,35 @@ class MiningManager:
         lag_bars: int | None = None,
         user_id: str | None = None,
     ) -> dict[str, Any]:
-        fam = str(family or "pairs").strip().lower()
-        if candidate_id == "example-lead-lag-directed":
-            fam = "lead_lag"
+        has_slots = slot_a is not None or slot_b is not None
+        meta = (
+            self.catalog._meta.get(str(candidate_id))
+            if (candidate_id is not None and not has_slots)
+            else None
+        )
+        if family is not None:
+            fam = str(family).strip().lower()
+            cid_s = str(candidate_id or "")
+            if meta is not None and meta.family != fam:
+                raise MiningError(
+                    "Requested candidate_id does not belong to the requested strategy family.",
+                    400,
+                )
+            if cid_s and not has_slots:
+                if fam == "pairs" and cid_s.startswith("example-lead-lag-"):
+                    raise MiningError(
+                        "Requested candidate_id does not belong to the requested strategy family.",
+                        400,
+                    )
+                if fam == "lead_lag" and cid_s.startswith("example-pair-"):
+                    raise MiningError(
+                        "Requested candidate_id does not belong to the requested strategy family.",
+                        400,
+                    )
+        elif meta is not None:
+            fam = meta.family
+        else:
+            fam = "pairs"
         if fam not in ALLOWED_FAMILIES:
             raise MiningError("Unsupported strategy family.", 400)
         if fam == "lead_lag" and not flags.family_lead_lag_enabled(user_id):

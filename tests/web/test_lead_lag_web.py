@@ -48,30 +48,51 @@ def _write_eod(root: Path, sym: str, dates: list[str], prices: np.ndarray) -> No
 
 
 def _build_lead_lag_warehouse(root: Path, *, T: int = 1600) -> list[str]:
-    """Create a PIT warehouse with a planted directed LEAD1 -> FOLL1 signal plus
-    two independent noise equities (NOISA, NOISB) and sector metadata."""
+    """Create a 14-symbol PIT warehouse (leave-two-out breadth >= 10) with a
+    planted directed LEAD1 -> FOLL1 signal, energy peers NOISA/NOISB, and 10
+    industrials noise equities (including tricky compliance stems like IT/ON)."""
     dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2018-01-02", periods=T)]
     fx = ll.f_leadlag(T=T, gamma_true=0.30, lag_true=1, seed=101)
     rng = np.random.Generator(np.random.PCG64(909))
-    p_noise_a = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, T)))
-    p_noise_b = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, T)))
 
     _write_eod(root, "LEAD1", dates, fx["prices"][:, 0])
     _write_eod(root, "FOLL1", dates, fx["prices"][:, 1])
-    _write_eod(root, "NOISA", dates, p_noise_a)
-    _write_eod(root, "NOISB", dates, p_noise_b)
+    noise_syms = [
+        "NOISA",
+        "NOISB",
+        "IND01",
+        "IND02",
+        "IND03",
+        "IND04",
+        "IND05",
+        "IND06",
+        "IND07",
+        "IND08",
+        "IT",
+        "ON",
+    ]
+    for s in noise_syms:
+        p_noise = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, T)))
+        _write_eod(root, s, dates, p_noise)
 
-    syms = ["LEAD1", "FOLL1", "NOISA", "NOISB"]
+    syms = ["LEAD1", "FOLL1", *noise_syms]
+    sectors = [
+        "technology",
+        "technology",
+        "energy",
+        "energy",
+        *(["industrials"] * 10),
+    ]
     u_dir = root / "universe"
     u_dir.mkdir(parents=True, exist_ok=True)
     top_df = pd.DataFrame(
         {
             "symbol": syms,
-            "exchange": ["US"] * 4,
-            "sector": ["technology", "technology", "energy", "energy"],
+            "exchange": ["US"] * len(syms),
+            "sector": sectors,
         }
     )
-    top_path = u_dir / "top4_pit_2024-06-01.parquet"
+    top_path = u_dir / "top14_pit_2024-06-01.parquet"
     top_df.to_parquet(top_path, index=False)
     (u_dir / "manifest.json").write_text(
         json.dumps(
@@ -269,17 +290,119 @@ def test_lead_lag_web_directed_modes_private_spec_and_compliance(tmp_path):
         assert r_rnd.status_code == 202, r_rnd.text
         rnd_meta = r_rnd.json()["run"]
         assert rnd_meta["mining_mode"] == "uniform_random"
-        # Directed subspace size for 4 symbols is 4 * 3 = 12 (not 6!)
-        assert rnd_meta["subspace_size"] == 12
+        # Directed subspace size for 14 symbols is 14 * 13 = 182
+        assert rnd_meta["subspace_size"] == 182
         rnd_done = _wait_run(client, rnd_meta["run_id"])
         assert rnd_done["status"] == "completed"
+        guard_api_payload(rnd_done, extra_symbols=syms)
 
-        # 8. /api/trials reports actual family="lead_lag" with zero ticker leaks
+        # 8. Cross-subspace directed sampling (technology x energy: exact 2*2=4)
+        r_cross = client.post(
+            "/api/mining/runs",
+            json={
+                "family": "lead_lag",
+                "slot_a": {"kind": "random", "subspace": "technology"},
+                "slot_b": {"kind": "random", "subspace": "energy"},
+                "scope_id": "free_5y_top1k",
+                "lag_bars": 1,
+                "formation": 120,
+                "open_z": 1.5,
+            },
+        )
+        assert r_cross.status_code == 202, r_cross.text
+        assert r_cross.json()["run"]["subspace_size"] == 4
+        _wait_run(client, r_cross.json()["run"]["run_id"])
+
+        # 9. Cross-family candidate_id mismatch fails closed with 400 (M2)
+        r_mis = client.post(
+            "/api/mining/runs",
+            json={
+                "family": "pairs",
+                "candidate_id": "example-lead-lag-directed",
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r_mis.status_code == 400
+        r_mis2 = client.post(
+            "/api/mining/runs",
+            json={
+                "family": "lead_lag",
+                "candidate_id": "example-pair-cointegrated",
+                "scope_id": "free_5y_top1k",
+            },
+        )
+        assert r_mis2.status_code == 400
+
+        # 10. /api/trials reports actual family="lead_lag" with zero ticker leaks
         r_trials = client.get("/api/trials")
         assert r_trials.status_code == 200
         tbody = r_trials.json()
         guard_api_payload(tbody, extra_symbols=syms)
         assert all(tr["family"] == "lead_lag" for tr in tbody["trials"])
+
+
+def test_lead_lag_low_breadth_and_compliance_bronze_floor(tmp_path):
+    """H3: leave-two-out returns NaN when active breadth < 10; compliance guard
+    allows bronze_floor_not_met even with ALL/IT/ON/DO/RUN/CONN seeded symbols."""
+    from sift.web.mining import PairCatalog
+
+    wh_dir = tmp_path / "wh_small"
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2018-01-02", periods=1600)]
+    rng = np.random.Generator(np.random.PCG64(31))
+    syms = ["ALL", "IT", "ON", "DO", "RUN", "CONN"]
+    for s in syms:
+        _write_eod(wh_dir, s, dates, 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, 1600))))
+    (wh_dir / "universe").mkdir(parents=True, exist_ok=True)
+    cat = PairCatalog(warehouse_dir=wh_dir, allow_synthetic_examples=False, require_pit_universe=False)
+    assert cat.has_warehouse
+    rm = cat._leave_two_out_market_returns(0, 1)
+    assert rm is not None and np.all(np.isnan(rm))
+
+    guard_api_payload(
+        {
+            "run_id": "run-deadbeef01",
+            "trial_id": "trial-000001",
+            "family": "lead_lag",
+            "verdict": "killed",
+            "survivor_class": "none",
+            "killed_at": "bronze_floor_not_met",
+            "verdict_copy": "Killed at the bronze floor — this is the product working.",
+        },
+        extra_symbols=frozenset(syms),
+    )
+
+
+def test_c3_holdout_never_leaks_into_s5_full_prices(tmp_path):
+    """C3: PairCatalog must pass disc_full (excluding the 252-bar frozen holdout),
+    NEVER full_pair, to S5 for both pairs and lead_lag."""
+    from sift.web.mining import HOLDOUT_BARS, REGISTRY_DEPTH_BARS, PairCatalog
+
+    # 1. Exactly 4032 total bars -> disc_full has 3780 < 4032 -> full_prices MUST be None
+    wh_dir = tmp_path / "wh_4032"
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2008-01-02", periods=REGISTRY_DEPTH_BARS)]
+    rng = np.random.Generator(np.random.PCG64(71))
+    syms = [f"SYM{i:02d}" for i in range(12)]
+    for s in syms:
+        _write_eod(wh_dir, s, dates, 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, len(dates)))))
+    (wh_dir / "universe").mkdir(parents=True, exist_ok=True)
+    cat = PairCatalog(warehouse_dir=wh_dir, allow_synthetic_examples=False, require_pit_universe=False)
+    assert cat._wh_holdout_start == REGISTRY_DEPTH_BARS - HOLDOUT_BARS
+    pin_p = cat._build_warehouse_pair_input(0, 1, scope_id="free_5y_top1k", formation=60, open_z=2.0, close_z=0.5)
+    pin_ll = cat._build_warehouse_lead_lag_input(0, 1, scope_id="free_5y_top1k", lag_bars=1, formation=120, open_z=1.5)
+    assert pin_p.full_prices is None and pin_ll.full_prices is None
+
+    # 2. 4284 total bars (4032 disc + 252 holdout) -> S5 receives strictly 4032 bars (no holdout)
+    wh_dir2 = tmp_path / "wh_4284"
+    dates2 = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2006-01-02", periods=REGISTRY_DEPTH_BARS + HOLDOUT_BARS)]
+    for s in syms:
+        _write_eod(wh_dir2, s, dates2, 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, len(dates2)))))
+    (wh_dir2 / "universe").mkdir(parents=True, exist_ok=True)
+    cat2 = PairCatalog(warehouse_dir=wh_dir2, allow_synthetic_examples=False, require_pit_universe=False)
+    pin_p2 = cat2._build_warehouse_pair_input(0, 1, scope_id="free_5y_top1k", formation=60, open_z=2.0, close_z=0.5)
+    pin_ll2 = cat2._build_warehouse_lead_lag_input(0, 1, scope_id="free_5y_top1k", lag_bars=1, formation=120, open_z=1.5)
+    assert pin_p2.full_prices is not None and pin_p2.full_prices.shape[0] == REGISTRY_DEPTH_BARS
+    assert pin_ll2.full_prices is not None and pin_ll2.full_prices.shape[0] == REGISTRY_DEPTH_BARS
+    assert pin_ll2.full_market_returns is not None and pin_ll2.full_market_returns.shape[0] == REGISTRY_DEPTH_BARS
 
 
 def test_lead_lag_kill_switch_fails_closed(tmp_path, monkeypatch):

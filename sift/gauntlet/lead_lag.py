@@ -14,9 +14,12 @@ Conventions
 * Zero look-ahead:
   - Cross-sectional demeaning against the active PIT universe equal-weight
     mean return ``r_M,t``.
-  - Leader AR(1) pre-whitening on non-overlapping lag ``R_A,t-W^(W)`` fitted
-    strictly inside each estimation window.
-  - Follower own-lag control ``b_t = R_B,t^(W)`` included in every regression.
+  - Leader daily AR(1) pre-whitening ``u_{A,t} = r_{A,t} - phi_hat * r_{A,t-1}``
+    fitted strictly inside each estimation window before forming ``W``-bar
+    cumulative innovations ``x_t = sum_{k=0}^{W-1} u_{A,t-k}``.
+  - Follower own-lag control ``b_t = R_{B,t}^(W)`` (plus ``r_{B,t}`` for
+    ``W > 1``) and structural one-step FWL contemporaneous leader controls
+    ``[r_{A,t+1}, ..., r_{A,t+H}]`` in the Berger (1982) IUT.
   - Positions decided at close of bar ``k`` earn return starting at bar ``k+1``
     with costs charged on fill bar ``k+1``.
 * HAC mandatory: S1/S2 use Newey-West HAC SE on ``gamma_hat`` with lag
@@ -124,25 +127,28 @@ def prewhiten_leader(
     *,
     phi_hat: float | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Leader AR(1) pre-whitening over horizon W on non-overlapping lags:
+    """Leader daily AR(1) pre-whitening aggregated over horizon ``W``:
 
-        R_{A,t}^(W) = c + phi_A * R_{A, t-W}^(W) + u_t
-        x_t = R_{A,t}^(W) - phi_hat_A * R_{A, t-W}^(W)
+        r_{A,t} = c + phi_A * r_{A, t-1} + u_{A,t}
+        u_hat_{A,t} = r_{A,t} - phi_hat_A * r_{A, t-1}
+        x_t = sum_{k=0}^{W-1} u_hat_{A, t-k}
 
-    Returns ``(x, phi_hat_A)``. When ``phi_hat`` is supplied (OOS block), it is
-    applied directly without re-estimating on future data.
+    Daily lag-1 pre-whitening prior to summing over ``W`` eliminates the MA(W-1)
+    overlap persistence that makes non-overlapping ``W``-bar AR(1) residuals
+    fail on ``W > 1`` contemporaneous-correlation confounders. When ``phi_hat``
+    is supplied (OOS block), it is applied directly with zero look-ahead.
     """
     w = int(W)
-    R_a = cumulative_returns(r_a_tilde, w)
-    T = R_a.size
-    R_prev = np.full(T, np.nan, dtype=float)
-    if T > w:
-        R_prev[w:] = R_a[:-w]
+    ra = np.asarray(r_a_tilde, float)
+    T = ra.size
+    ra_prev = np.full(T, np.nan, dtype=float)
+    if T > 1:
+        ra_prev[1:] = ra[:-1]
     if phi_hat is None:
-        valid = np.isfinite(R_a) & np.isfinite(R_prev)
+        valid = np.isfinite(ra) & np.isfinite(ra_prev)
         if int(valid.sum()) >= 5:
-            prev_v = R_prev[valid]
-            cur_v = R_a[valid]
+            prev_v = ra_prev[valid]
+            cur_v = ra[valid]
             prev_c = prev_v - prev_v.mean()
             denom = float(np.dot(prev_c, prev_c))
             if denom > 1e-18:
@@ -153,7 +159,8 @@ def prewhiten_leader(
             phi = 0.0
     else:
         phi = float(phi_hat)
-    x = R_a - phi * R_prev
+    u = ra - phi * ra_prev
+    x = cumulative_returns(u, w)
     return x, phi
 
 
@@ -169,10 +176,9 @@ def build_regression_arrays(
 
         y_{t+1}^(H) = alpha + gamma * x_t + phi * b_t + eps_{t+1}
 
-    where ``x_t = R_{A,t}^(W) - phi_A_hat * R_{A,t-W}^(W)`` is the pre-whitened
-    leader W-bar innovation, ``b_t = R_{B,t}^(W)`` is the follower's own-lag
-    control, and ``y_{t+1}^(H)`` is the follower's forward H-bar return
-    starting at bar ``t+1``.
+    where ``x_t`` is the cumulative W-bar daily-prewhitened leader innovation,
+    ``b_t = R_{B,t}^(W)`` is the follower's own-lag control, and
+    ``y_{t+1}^(H)`` is the follower's forward H-bar return starting at ``t+1``.
     """
     W = int(lag_bars)
     H = W if hold_bars is None else int(hold_bars)
@@ -197,17 +203,18 @@ def _build_iut_regression_arrays(
     *,
     phi_a: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
-    """Assemble paired ``(y_pred, y_struct, x, b, phi_a, mask)`` strictly inside
+    """Assemble paired ``(y, x, Z_pred, Z_struct, phi_a, mask)`` strictly inside
     an estimation window for the Berger (1982) Intersection-Union Test (IUT):
 
-    * ``y_pred = R_{B,t+1..t+H}^(H)`` tests causal Granger predictability
-      (rejects reverse direction ``B -> A`` without collider bias).
-    * ``y_struct = y_pred - beta0_hat * R_{A,t+1..t+H}^(H)`` removes the
-      contemporaneous-loading × leader-AR(1) confounder (``F-LEADLAG-CONTEMP``:
-      ``r_{B,t+1} = beta0 * r_{A,t+1} + ...`` with ``gamma* = 0``).
+    * ``Z_pred``: ``[1, r_{B,t}]`` (or ``[1, b_t, r_{B,t}]`` for ``W > 1``)
+      tests causal Granger predictability (rejects reverse direction ``B -> A``).
+    * ``Z_struct``: ``[Z_pred, r_{A,t+1}, ..., r_{A,t+H}]`` includes forward
+      contemporaneous leader returns directly inside the single-step FWL
+      control matrix, eliminating ``F-LEADLAG-CONTEMP`` across all ``W``
+      without two-step Pagan (1984) generated-regressor SE bias.
 
-    Both targets use only bars strictly inside the historical estimation window;
-    OOS execution remains 100% causal (bars ``<= k`` only).
+    Both regressions use only bars strictly inside the historical estimation
+    window; OOS execution remains 100% causal (bars ``<= k`` only).
     """
     W = int(lag_bars)
     H = W if hold_bars is None else int(hold_bars)
@@ -217,41 +224,64 @@ def _build_iut_regression_arrays(
         raise ValueError(
             f"leader length {ra.size} does not match follower length {rb.size}"
         )
+    T = ra.size
     x_full, phi = prewhiten_leader(ra, W, phi_hat=phi_a)
     b_full = cumulative_returns(rb, W)
-    y_pred = forward_cumulative_returns(rb, H)
-    y_lead = forward_cumulative_returns(ra, H)
+    y_full = forward_cumulative_returns(rb, H)
+    fwd_a = np.full((T, H), np.nan, dtype=float)
+    for h in range(1, H + 1):
+        if T > h:
+            fwd_a[: T - h, h - 1] = ra[h:]
 
-    contemp_mask = np.isfinite(x_full) & np.isfinite(b_full)
-    if int(contemp_mask.sum()) >= 5:
-        xc = x_full[contemp_mask] - float(np.mean(x_full[contemp_mask]))
-        bc = b_full[contemp_mask] - float(np.mean(b_full[contemp_mask]))
-        vx = float(np.dot(xc, xc))
-        beta0_hat = float(np.dot(xc, bc) / vx) if vx > 1e-18 else 0.0
-    else:
-        beta0_hat = 0.0
-
-    y_struct = y_pred - beta0_hat * y_lead
     mask = (
         np.isfinite(x_full)
         & np.isfinite(b_full)
-        & np.isfinite(y_pred)
-        & np.isfinite(y_struct)
+        & np.isfinite(y_full)
+        & np.isfinite(rb)
+        & np.all(np.isfinite(fwd_a), axis=1)
     )
-    return y_pred[mask], y_struct[mask], x_full[mask], b_full[mask], phi, mask
+    n = int(mask.sum())
+    if n == 0:
+        n_pred_cols = 2 if W == 1 else 3
+        return (
+            np.zeros(0, dtype=float),
+            np.zeros(0, dtype=float),
+            np.zeros((0, n_pred_cols), dtype=float),
+            np.zeros((0, n_pred_cols + H), dtype=float),
+            phi,
+            mask,
+        )
+    ones = np.ones(n, dtype=float)
+    if W == 1:
+        Z_pred = np.column_stack([ones, rb[mask]])
+    else:
+        Z_pred = np.column_stack([ones, b_full[mask], rb[mask]])
+    Z_struct = np.column_stack([Z_pred, fwd_a[mask]])
+    return y_full[mask], x_full[mask], Z_pred, Z_struct, phi, mask
 
 
 # --------------------------------------------------------------------------
 # Exact Newey-West HAC partial regression & fast FWL permutation kernel
 # --------------------------------------------------------------------------
 
-def _fwl_basis_and_y(y: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Orthonormal basis Q_b for [1, b] and residualized target y_perp."""
-    n = y.size
-    Z = np.column_stack([np.ones(n, dtype=float), b])
-    Q_b, _ = np.linalg.qr(Z, mode="reduced")
-    y_perp = y - Q_b @ (Q_b.T @ y)
-    return Q_b, y_perp
+def _fwl_basis_and_y(y: np.ndarray, b_or_Z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rank-revealing SVD orthonormal basis ``Q`` for control matrix ``Z``
+    (accepting 1D ``b`` -> ``[1, b]`` or 2D ``Z``) and residualized target."""
+    yv = np.asarray(y, float)
+    n = yv.size
+    ctrl = np.asarray(b_or_Z, float)
+    if ctrl.ndim == 1:
+        Z = np.column_stack([np.ones(n, dtype=float), ctrl])
+    else:
+        Z = ctrl
+    if n == 0 or Z.shape[1] == 0:
+        return np.zeros((n, 0), dtype=float), yv.copy()
+    U, sv, _ = np.linalg.svd(Z, full_matrices=False)
+    smax = float(sv[0]) if sv.size > 0 else 0.0
+    tol = max(Z.shape) * np.finfo(float).eps * max(smax, 1e-18)
+    Q = U[:, sv > tol]
+    y_perp = yv - Q @ (Q.T @ yv)
+    return Q, y_perp
 
 
 def _fwl_hac_gamma_t(
@@ -389,20 +419,20 @@ def ols_hac_gamma(
 
 
 def _ols_iut_hac_gamma(
-    y_pred: np.ndarray,
-    y_struct: np.ndarray,
+    y: np.ndarray,
     x: np.ndarray,
-    b: np.ndarray,
+    Z_pred: np.ndarray,
+    Z_struct: np.ndarray,
     *,
     hold_bars: int = 1,
     lag: int | None = None,
 ) -> dict:
-    """IUT Newey-West HAC fit combining causal Granger and structural targets."""
-    yp = np.asarray(y_pred, float)
-    ys = np.asarray(y_struct, float)
+    """IUT Newey-West HAC fit combining causal Granger and one-step structural FWL controls."""
+    yv = np.asarray(y, float)
     xv = np.asarray(x, float)
-    bv = np.asarray(b, float)
-    n = yp.size
+    Zp = np.asarray(Z_pred, float)
+    Zs = np.asarray(Z_struct, float)
+    n = yv.size
     if n < 5:
         return {
             "alpha": 0.0,
@@ -419,11 +449,18 @@ def _ols_iut_hac_gamma(
         else max(0, int(lag))
     )
     L = min(L, n - 1)
-    X = np.column_stack([np.ones(n, dtype=float), xv, bv])
-    coef, _, _, _ = np.linalg.lstsq(X, yp, rcond=None)
-    Q_b, y_perp_p = _fwl_basis_and_y(yp, bv)
-    y_perp_s = ys - Q_b @ (Q_b.T @ ys)
-    gamma, se, t_hac = _iut_hac_gamma_t(xv, Q_b, y_perp_p, y_perp_s, L)
+    X_pred = np.column_stack([Zp[:, :1], xv, Zp[:, 1:]])
+    coef, _, _, _ = np.linalg.lstsq(X_pred, yv, rcond=None)
+    Q_p, y_pp = _fwl_basis_and_y(yv, Zp)
+    Q_s, y_ps = _fwl_basis_and_y(yv, Zs)
+    gp, sp, tp = _fwl_hac_gamma_t(xv, Q_p, y_pp, L)
+    gs, ss, ts = _fwl_hac_gamma_t(xv, Q_s, y_ps, L)
+    if not (math.isfinite(tp) and math.isfinite(ts)) or (gp * gs) <= 0.0:
+        gamma, se, t_hac = 0.0, math.inf, 0.0
+    elif abs(tp) <= abs(ts):
+        gamma, se, t_hac = gp, sp, tp
+    else:
+        gamma, se, t_hac = gs, ss, ts
     return {
         "alpha": float(coef[0]),
         "gamma": float(gamma),
@@ -495,8 +532,8 @@ def s0_lead_lag_sanity(
 
     ra_tilde = demean_returns(ra_raw, market_returns)
     rb_tilde = demean_returns(rb_raw, market_returns)
-    yp, ys, x, b, phi_a, _ = _build_iut_regression_arrays(ra_tilde, rb_tilde, W, H)
-    fit = _ols_iut_hac_gamma(yp, ys, x, b, hold_bars=H)
+    yv, x, Zp, Zs, phi_a, _ = _build_iut_regression_arrays(ra_tilde, rb_tilde, W, H)
+    fit = _ols_iut_hac_gamma(yv, x, Zp, Zs, hold_bars=H)
 
     gamma_ok = True
     if gamma_true is not None:
@@ -539,8 +576,8 @@ def s1_lead_lag_screen(
     """S1 discovery screen: ``|t_HAC(gamma_hat)| >= threshold`` (two-sided)."""
     W = int(lag_bars)
     H = W if hold_bars is None else int(hold_bars)
-    yp, ys, x, b, phi_a, _ = _build_iut_regression_arrays(r_a_tilde, r_b_tilde, W, H)
-    fit = _ols_iut_hac_gamma(yp, ys, x, b, hold_bars=H)
+    yv, x, Zp, Zs, phi_a, _ = _build_iut_regression_arrays(r_a_tilde, r_b_tilde, W, H)
+    fit = _ols_iut_hac_gamma(yv, x, Zp, Zs, hold_bars=H)
     t_hac = float(fit["t_hac"])
     passed = math.isfinite(t_hac) and abs(t_hac) >= float(threshold)
     return {
@@ -567,21 +604,27 @@ def s2_lead_lag_permutation(
     B: int = cfg.S2_B,
     seed: int = 0,
 ) -> dict:
-    """S2 block-permutation null for `lead_lag` (spec §3 S2):
+    """Exact Berger (1982) IUT block-permutation null for ``lead_lag`` (spec §3 S2):
 
-    Holds follower ``y`` and own-lag control ``b_t`` fixed while block-permuting
-    the pre-whitened leader series ``x_t`` using contiguous blocks of length
-    ``b = stats.block_length(n)`` under ``PCG64(seed)``. Test statistic is the
-    IUT ``|t_HAC(gamma)|``; ``p_perm = (1 + #{T_b >= T_obs}) / (B + 1)``.
+    Holds follower ``y`` and control matrices ``Z_pred`` / ``Z_struct`` fixed
+    while block-permuting the pre-whitened leader series ``x_t`` using blocks of
+    length ``b = stats.block_length(n)`` under ``PCG64(seed)``. Computes separate
+    marginal permutation p-values for causal Granger predictability and
+    contemporaneous-controlled structural transmission on each permutation draw
+    and returns ``p_perm = max(p_perm_pred, p_perm_struct)`` (or ``1.0`` when
+    the two observed slope signs disagree), guaranteeing exact level ``<= alpha``
+    even when contemporaneous loading ``beta_0`` is large.
     """
     W = int(lag_bars)
     H = W if hold_bars is None else int(hold_bars)
-    yp, ys, x, b, phi_a, _ = _build_iut_regression_arrays(r_a_tilde, r_b_tilde, W, H)
-    n = yp.size
+    yv, x, Zp, Zs, phi_a, _ = _build_iut_regression_arrays(r_a_tilde, r_b_tilde, W, H)
+    n = yv.size
     if n < 10:
         return {
             "observed": 0.0,
             "p_perm": 1.0,
+            "p_perm_pred": 1.0,
+            "p_perm_struct": 1.0,
             "B": int(B),
             "block_len": cfg.S2_MIN_BLOCK,
             "seed": int(seed),
@@ -591,22 +634,51 @@ def s2_lead_lag_permutation(
             "lag": 0,
         }
     L = min(max(H - 1, stats.nw_lag(n)), n - 1)
-    Q_b, y_perp_p = _fwl_basis_and_y(yp, b)
-    y_perp_s = ys - Q_b @ (Q_b.T @ ys)
-    gamma_obs, _, t_obs_signed = _iut_hac_gamma_t(x, Q_b, y_perp_p, y_perp_s, L)
-    t_obs = abs(t_obs_signed) if math.isfinite(t_obs_signed) else 0.0
+    Q_p, y_pp = _fwl_basis_and_y(yv, Zp)
+    Q_s, y_ps = _fwl_basis_and_y(yv, Zs)
+    gp_obs, _, tp_obs = _fwl_hac_gamma_t(x, Q_p, y_pp, L)
+    gs_obs, _, ts_obs = _fwl_hac_gamma_t(x, Q_s, y_ps, L)
     b_len = stats.block_length(n)
+    if not (math.isfinite(tp_obs) and math.isfinite(ts_obs)) or (gp_obs * gs_obs) <= 0.0:
+        return {
+            "observed": 0.0,
+            "p_perm": 1.0,
+            "p_perm_pred": 1.0,
+            "p_perm_struct": 1.0,
+            "B": int(B),
+            "block_len": int(b_len),
+            "seed": int(seed),
+            "gamma": 0.0,
+            "t_hac": 0.0,
+            "phi_leader": float(phi_a),
+            "n": int(n),
+            "lag": int(L),
+        }
+    gamma_obs, t_obs_signed = (
+        (gp_obs, tp_obs) if abs(tp_obs) <= abs(ts_obs) else (gs_obs, ts_obs)
+    )
+    tp_abs = abs(tp_obs)
+    ts_abs = abs(ts_obs)
+    t_obs = abs(t_obs_signed)
     rng = np.random.Generator(np.random.PCG64(int(seed)))
-    ge = 0
+    ge_pred = 0
+    ge_struct = 0
     for _ in range(int(B)):
         x_perm = stats._block_permute(x, b_len, rng)
-        _, _, t_b = _iut_hac_gamma_t(x_perm, Q_b, y_perp_p, y_perp_s, L)
-        if math.isfinite(t_b) and abs(t_b) >= t_obs:
-            ge += 1
-    p_perm = (1.0 + ge) / (int(B) + 1.0)
+        _, _, tp_b = _fwl_hac_gamma_t(x_perm, Q_p, y_pp, L)
+        _, _, ts_b = _fwl_hac_gamma_t(x_perm, Q_s, y_ps, L)
+        if math.isfinite(tp_b) and abs(tp_b) >= tp_abs:
+            ge_pred += 1
+        if math.isfinite(ts_b) and abs(ts_b) >= ts_abs:
+            ge_struct += 1
+    p_perm_pred = (1.0 + ge_pred) / (int(B) + 1.0)
+    p_perm_struct = (1.0 + ge_struct) / (int(B) + 1.0)
+    p_perm = max(p_perm_pred, p_perm_struct)
     return {
         "observed": float(t_obs),
         "p_perm": float(p_perm),
+        "p_perm_pred": float(p_perm_pred),
+        "p_perm_struct": float(p_perm_struct),
         "B": int(B),
         "block_len": int(b_len),
         "seed": int(seed),
@@ -640,7 +712,12 @@ def lead_lag_walk_forward(
     * All parameters (``phi_A``, ``gamma_hat``, ``sgn(gamma_hat)``, ``mu_x``,
       ``sigma_x``, follower Roll half-spread ``hs_B``) estimated strictly on
       the formation window ``[start - formation, start)`` (zero look-ahead).
-    * Position decided at close of bar ``k`` earns return starting at bar ``k+1``.
+    * Continuous position & hold state carried across walk-forward block
+      boundaries (no artificial block-boundary flattening or cost spikes), with
+      costs evaluated once on the full OOS series and ``net_oos = net[form:]``
+      returned alongside bar-aligned ``net`` so warmup zeros never dilute stats.
+    * Position decided at close of bar ``k`` earns return starting at bar ``k+1``
+      with costs charged on fill bar ``k+1``.
     * Primary (gating) series: market-neutralized follower return
       ``p_k * r_tilde_{B,k+1}`` charged with follower Roll half-spread +
       ``1.0`` bps market-hedge leg floor + live participation slippage via
@@ -665,27 +742,25 @@ def lead_lag_walk_forward(
     rb_raw = log_returns(P[:, 1])
     ra_tilde = demean_returns(ra_raw, market_returns)
     rb_tilde = demean_returns(rb_raw, market_returns)
-    R_a = cumulative_returns(ra_tilde, W)
 
-    net = np.zeros(T, dtype=float)
     gross = np.zeros(T, dtype=float)
-    raw_net = np.zeros(T, dtype=float)
     raw_gross = np.zeros(T, dtype=float)
     positions = np.zeros(T, dtype=float)
     z_all = np.full(T, np.nan, dtype=float)
     hs_b_all = np.full(T, cost_model.half_spread_bps, dtype=float)
 
     t = form
+    hold_rem = 0
     while t < T:
         end = min(t + st, T)
         lo = max(0, t - form)
         hi = t
 
         # Strictly in-sample formation window [lo:hi] (bars < t only)
-        yp_f, ys_f, x_f, b_f, phi_a, _ = _build_iut_regression_arrays(
+        yf, xf, Zpf, Zsf, phi_a, _ = _build_iut_regression_arrays(
             ra_tilde[lo:hi], rb_tilde[lo:hi], W, H
         )
-        fit = _ols_iut_hac_gamma(yp_f, ys_f, x_f, b_f, hold_bars=H)
+        fit = _ols_iut_hac_gamma(yf, xf, Zpf, Zsf, hold_bars=H)
         gamma_hat = float(fit["gamma"])
         x_form, _ = prewhiten_leader(ra_tilde[lo:hi], W, phi_hat=phi_a)
         x_fin = x_form[np.isfinite(x_form)]
@@ -714,63 +789,54 @@ def lead_lag_walk_forward(
             hs_arr = np.asarray(half_spreads, float)
             hs_b = float(hs_arr) if hs_arr.ndim == 0 else float(hs_arr[t])
 
-        blen = end - t
-        pos_block = np.zeros(blen, dtype=float)
-        hold_rem = 0
-        for j in range(blen):
-            k = t + j
-            if k - W >= 0 and np.isfinite(R_a[k]) and np.isfinite(R_a[k - W]):
-                x_k = float(R_a[k] - phi_a * R_a[k - W])
+        for k in range(t, end):
+            if k - W >= 0 and np.all(np.isfinite(ra_tilde[k - W : k + 1])):
+                u_win = ra_tilde[k - W + 1 : k + 1] - phi_a * ra_tilde[k - W : k]
+                x_k = float(np.sum(u_win))
                 z_k = (x_k - mu_x) / sd_x if sd_x > 1e-12 else math.nan
             else:
                 z_k = math.nan
             z_all[k] = z_k
             hs_b_all[k] = hs_b
+            prev_pos = positions[k - 1] if k > 0 else 0.0
             if math.isfinite(z_k) and abs(z_k) >= oz and sign_g != 0.0:
-                pos_block[j] = sign_g * (1.0 if z_k > 0.0 else -1.0)
+                positions[k] = sign_g * (1.0 if z_k > 0.0 else -1.0)
                 hold_rem = H
-            elif hold_rem > 1 and j > 0:
-                pos_block[j] = pos_block[j - 1]
+            elif hold_rem > 1:
+                positions[k] = prev_pos
                 hold_rem -= 1
             else:
-                pos_block[j] = 0.0
+                positions[k] = 0.0
                 hold_rem = 0
-
-        # Bar k+1 earns pos[k] * r_tilde_{B, k+1} (no same-bar fill)
-        rb_tilde_blk = np.nan_to_num(rb_tilde[t:end], nan=0.0)
-        rb_raw_blk = np.nan_to_num(rb_raw[t:end], nan=0.0)
-        g_blk = np.zeros(blen, dtype=float)
-        rg_blk = np.zeros(blen, dtype=float)
-        if blen >= 2:
-            g_blk[1:] = pos_block[:-1] * rb_tilde_blk[1:]
-            rg_blk[1:] = pos_block[:-1] * rb_raw_blk[1:]
-
-        # Primary costs: follower Roll hs_B + 1.0 bps market-hedge leg floor
-        n_blk = stats.apply_costs(
-            g_blk,
-            pos_block,
-            cost_model,
-            hedge=np.ones(blen, dtype=float),
-            half_spread_bps_x=cfg.LEAD_LAG_INDEX_HEDGE_BPS,
-            half_spread_bps_y=hs_b,
-        )
-        # Diagnostic unhedged costs: follower leg only
-        rn_blk = stats.apply_costs(
-            rg_blk,
-            pos_block,
-            cost_model,
-            hedge=np.zeros(blen, dtype=float),
-            half_spread_bps_x=0.0,
-            half_spread_bps_y=hs_b,
-        )
-
-        positions[t:end] = pos_block
-        gross[t:end] = g_blk
-        net[t:end] = n_blk
-        raw_gross[t:end] = rg_blk
-        raw_net[t:end] = rn_blk
         t = end
 
+    # Bar k+1 earns positions[k] * r_tilde_{B, k+1} continuously across all blocks
+    rb_tilde_clean = np.nan_to_num(rb_tilde, nan=0.0)
+    rb_raw_clean = np.nan_to_num(rb_raw, nan=0.0)
+    if T >= 2:
+        gross[1:] = positions[:-1] * rb_tilde_clean[1:]
+        raw_gross[1:] = positions[:-1] * rb_raw_clean[1:]
+
+    # Primary costs: follower Roll hs_B + 1.0 bps market-hedge leg floor
+    net = stats.apply_costs(
+        gross,
+        positions,
+        cost_model,
+        hedge=np.ones(T, dtype=float),
+        half_spread_bps_x=cfg.LEAD_LAG_INDEX_HEDGE_BPS,
+        half_spread_bps_y=hs_b_all,
+    )
+    # Diagnostic unhedged costs: follower leg only
+    raw_net = stats.apply_costs(
+        raw_gross,
+        positions,
+        cost_model,
+        hedge=np.zeros(T, dtype=float),
+        half_spread_bps_x=0.0,
+        half_spread_bps_y=hs_b_all,
+    )
+
+    oos_start = min(form, T)
     abs_z = np.abs(z_all)
     fin_z = abs_z[np.isfinite(abs_z)]
     current_abs_z = float(fin_z[-1]) if fin_z.size > 0 else None
@@ -780,6 +846,9 @@ def lead_lag_walk_forward(
         "gross": gross,
         "raw_net": raw_net,
         "raw_gross": raw_gross,
+        "net_oos": net[oos_start:],
+        "raw_net_oos": raw_net[oos_start:],
+        "oos_start": int(oos_start),
         "positions": positions,
         "abs_z": abs_z,
         "current_abs_z": current_abs_z,
@@ -808,7 +877,6 @@ def latest_lead_lag_abs_z(
         return None
     ra_raw = log_returns(P[:, 0])
     ra_tilde = demean_returns(ra_raw, market_returns)
-    R_a = cumulative_returns(ra_tilde, W)
 
     # Fit phi_A, mu_x, sigma_x strictly on bars < T - 1
     hi = T - 1
@@ -821,9 +889,10 @@ def latest_lead_lag_abs_z(
     if not math.isfinite(sd_x) or sd_x <= 1e-12:
         return None
     mu_x = float(x_fin.mean())
-    if not (np.isfinite(R_a[hi]) and np.isfinite(R_a[hi - W])):
+    if hi - W < 0 or not np.all(np.isfinite(ra_tilde[hi - W : hi + 1])):
         return None
-    x_now = float(R_a[hi] - phi_a * R_a[hi - W])
+    u_now = ra_tilde[hi - W + 1 : hi + 1] - phi_a * ra_tilde[hi - W : hi]
+    x_now = float(np.sum(u_now))
     z_now = (x_now - mu_x) / sd_x
     if not math.isfinite(z_now):
         return None

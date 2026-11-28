@@ -272,17 +272,23 @@ class GauntletRunner:
         n_stratum, v_stratum = self.ledger.stratum_stats(scope_id, family=fam)
         n_eff, rho_bar, epoch, neff_method, neff_detail = self._admission_n_eff(
             scope_id, n_stratum, family=fam)
+        t_eff_cap = (
+            min(float(t_eff), float(T))
+            if (t_eff is not None and math.isfinite(float(t_eff)) and float(t_eff) > 1.0)
+            else None
+        )
         # the candidate's own S4 statistic enters the stratum variance
         returns = getattr(self, "_last_s4_returns", None)
         skew, kurt = stats.skew_kurt(returns) if returns is not None else (0.0, 3.0)
         d = stats.dsr(sr_hat_per_bar, T, max(n_stratum, 1), v_stratum,
-                      skew=skew, kurt=kurt, n_eff=n_eff, t_eff=t_eff)
+                      skew=skew, kurt=kurt, n_eff=n_eff, t_eff=t_eff_cap)
         # BH-FDR strictly over the (family, scope_id) stratum's S2 p-values
+        # (exclude this trial's own S2 row before appending `p_value` once).
         rows = self.ledger.con.execute(
             "SELECT sr.p_value FROM stage_result sr JOIN trial t"
             " ON sr.trial_id = t.trial_id WHERE t.family=? AND t.scope_id=?"
-            " AND sr.stage='s2' AND sr.p_value IS NOT NULL",
-            (fam, scope_id),
+            " AND sr.stage='s2' AND sr.p_value IS NOT NULL AND sr.trial_id != ?",
+            (fam, scope_id, trial_id),
         ).fetchall()
         pvals = [r[0] for r in rows] + [p_value]
         bh = stats.bh_fdr(np.array(pvals), q=cfg.S3_BH_Q)
@@ -305,7 +311,7 @@ class GauntletRunner:
                                    "neff_detail": neff_detail,
                                    "admission_epoch": epoch,
                                    "skew": skew, "kurt": kurt,
-                                   "t_eff": t_eff,
+                                   "t_eff": t_eff_cap,
                                    "admission_label": (
                                        "admission evidence at mint-time N "
                                        "(DSR gate only — never a tier input, "
@@ -330,12 +336,13 @@ class GauntletRunner:
         p_perm: float | None = None,
         *,
         use_hac: bool = False,
+        hac_lag: int | None = None,
     ) -> StageResult:
         """S4 cost-aware walk-forward — v4.2 §2: a SCORED stage, not a kill.
         The stage row records pass|fail against the pre-registered bar
         (net SR > S4_NET_SR_MIN, |t_net| >= tau_cal(scope), MinTRL <= T or
-        MinTRL <= T_eff when HAC is active) AND the full score in the stage
-        detail either way; in v4.2 the bar defines the gold/platinum evidence
+        MinTRL <= min(T_eff, T) when HAC is active) AND the full score in the
+        stage detail either way; in v4.2 the bar defines the gold/platinum evidence
         tiers, not a kill line — S0-S2 passers survive S4 regardless.
 
         UNITS (#1): the s4 stage row stores statistic=sr_ann (ANNUALIZED);
@@ -347,19 +354,25 @@ class GauntletRunner:
         T = r.size
         sr_ann = stats.sharpe_ratio(r) if T >= 2 else 0.0
         if use_hac:
-            hac = stats.t_stat_sharpe_hac(r)
+            hac = stats.t_stat_sharpe_hac(r, lag=hac_lag)
             t_net = float(hac["t"])
-            t_eff = float(hac["t_eff"])
-            hac_lag = int(hac["lag"])
+            t_eff_raw = float(hac["t_eff"])
+            t_eff = (
+                min(t_eff_raw, float(T))
+                if math.isfinite(t_eff_raw) and t_eff_raw > 0.0
+                else 0.0
+            )
+            hac_lag_used = int(hac["lag"])
         else:
             t_net = stats.t_stat_sharpe(r)
+            t_eff_raw = float(T)
             t_eff = float(T)
-            hac_lag = 0
+            hac_lag_used = 0
         skew, kurt = stats.skew_kurt(r)
         sr_bar = sr_ann / np.sqrt(cfg.BARS_PER_YEAR)
         min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05)
         tau = cfg.tau_cal(scope_id)
-        sample_cap = t_eff if use_hac else T
+        sample_cap = t_eff if use_hac else float(T)
         passed = (
             (sr_ann > cfg.S4_NET_SR_MIN)
             and (abs(t_net) >= tau)
@@ -378,7 +391,8 @@ class GauntletRunner:
         }
         if use_hac:
             detail["t_eff"] = t_eff
-            detail["hac_lag"] = hac_lag
+            detail["t_eff_raw"] = t_eff_raw
+            detail["hac_lag"] = hac_lag_used
             detail["use_hac"] = True
         return StageResult("s4", "pass" if passed else "fail",
                            statistic=sr_ann, threshold=tau,
@@ -441,8 +455,9 @@ class GauntletRunner:
         # S4 walk-forward at full depth runs ONLY on the leading pre-delist
         # window (leading_valid_window) — never on a window that contains a
         # post-delist row in any leg.
-        T_use = min(prices.shape[0], max(s5stats.leading_valid_window(mask), 2))
-        window = prices[:T_use]
+        v_start, v_end = s5stats.valid_window_slice(mask)
+        T_use = max(v_end - v_start, 0)
+        window = prices[v_start:v_end] if T_use >= 2 else prices[:0]
         wf = stats.walk_forward_returns(window)
         net = wf["net"]
         net = net[np.isfinite(net)]
@@ -450,13 +465,12 @@ class GauntletRunner:
         # the registered config (config.S5_VARIANT_GRID) — a genuine
         # multi-configuration returns matrix. CSCV on a single config is
         # meaningless, so the old hardcoded pbo=0.0 shortcut is gone
-        # (soundness #2). Each variant runs the same delist-safe leading
+        # (soundness #2). Each variant runs the same delist-safe contiguous
         # window walk-forward with its own formation/open_z/close_z/step;
-        # the grid digest is recorded in the stage detail so the PBO input
-        # is auditable / pre-registered. If the window is too short for
-        # S blocks, cscv_pbo returns None and the verdict FAILS CLOSED on
-        # the pbo check (soundness #15) — never a fabricated 0.0.
+        # the leading max(formation) warmup rows are trimmed before CSCV
+        # so Block 0 carries zero artificial formation-window zeros.
         grid = cfg.s5_variant_grid()
+        max_form = max(int(v["formation"]) for v in grid)
         cols = []
         for v in grid:
             wv = stats.walk_forward_returns(
@@ -472,7 +486,8 @@ class GauntletRunner:
         for j, c in enumerate(cols):
             k = min(T_use, c.size)
             R[:k, j] = c[:k]
-        pbo = stats.cscv_pbo(R, S=cfg.S5_CSCV_S, seed=seed)
+        R_cscv = R[max_form:] if T_use > max_form else R[:0]
+        pbo = stats.cscv_pbo(R_cscv, S=cfg.S5_CSCV_S, seed=seed)
         pbo_n_configs = len(grid)
         pbo_grid_digest = cfg.s5_variant_grid_digest()
         # S3 at registry_depth with the stratum denominator from the ledger
@@ -555,23 +570,35 @@ class GauntletRunner:
         seed = self.seed if seed is None else seed
         prices = np.asarray(full_prices, float)
         mask = s5stats.delist_mask(prices, delist_idx)
-        T_use = min(prices.shape[0], max(s5stats.leading_valid_window(mask), 2))
-        window = prices[:T_use]
+        v_start, v_end = s5stats.valid_window_slice(mask)
+        T_use = max(v_end - v_start, 0)
+        window = prices[v_start:v_end] if T_use >= 2 else prices[:0]
         rm_win = (
             None
             if full_market_returns is None
-            else np.asarray(full_market_returns, float)[:T_use]
+            else (
+                np.asarray(full_market_returns, float)[v_start:v_end]
+                if T_use >= 2
+                else np.asarray(full_market_returns, float)[:0]
+            )
         )
-        # S2 at full depth on delist-safe leading valid window
-        r_valid = s5stats.valid_returns(window, None, mask[:T_use])
-        ra_tilde = ll.demean_returns(r_valid[:, 0], rm_win)
-        rb_tilde = ll.demean_returns(r_valid[:, 1], rm_win)
-        s2 = ll.s2_lead_lag_permutation(
-            ra_tilde, rb_tilde, lag_bars=W, hold_bars=H, B=s2_B, seed=seed
-        )
+        # S2 at full depth on delist-safe contiguous valid window
+        if T_use >= 2:
+            r_valid = s5stats.valid_returns(window, None, mask[v_start:v_end])
+            ra_tilde = ll.demean_returns(r_valid[:, 0], rm_win)
+            rb_tilde = ll.demean_returns(r_valid[:, 1], rm_win)
+            s2 = ll.s2_lead_lag_permutation(
+                ra_tilde, rb_tilde, lag_bars=W, hold_bars=H, B=s2_B, seed=seed
+            )
+        else:
+            s2 = {
+                "p_perm": 1.0,
+                "block_len": cfg.S2_MIN_BLOCK,
+                "n": 0,
+            }
         p_perm = float(s2["p_perm"])
 
-        # S4 walk-forward at full depth on delist-safe leading window
+        # S4 walk-forward at full depth on delist-safe contiguous window (OOS slice)
         wf = ll.lead_lag_walk_forward(
             window,
             market_returns=rm_win,
@@ -582,11 +609,14 @@ class GauntletRunner:
             step=step,
             half_spreads=half_spreads,
         )
-        net = wf["net"]
+        net = wf["net_oos"]
         net = net[np.isfinite(net)]
 
         # CSCV (S=16) over the pre-registered 9-point S5_VARIANT_GRID_LEAD_LAG
+        # Trims the leading max(formation) warmup rows before CSCV so Block 0
+        # is pure OOS with zero leading warmup zeros.
         grid = cfg.s5_variant_grid_lead_lag(W)
+        max_form = max(int(v["formation"]) for v in grid)
         cols = []
         for v in grid:
             wv = ll.lead_lag_walk_forward(
@@ -607,14 +637,25 @@ class GauntletRunner:
         for j, c in enumerate(cols):
             k = min(T_use, c.size)
             R[:k, j] = c[:k]
-        pbo = stats.cscv_pbo(R, S=cfg.S5_CSCV_S, seed=seed)
+        R_cscv = R[max_form:] if T_use > max_form else R[:0]
+        pbo = stats.cscv_pbo(R_cscv, S=cfg.S5_CSCV_S, seed=seed)
         pbo_grid_digest = cfg.s5_variant_grid_lead_lag_digest(W)
 
         sr_ann = stats.sharpe_ratio(net) if net.size >= 2 else 0.0
-        hac = stats.t_stat_sharpe_hac(net) if net.size >= 2 else {"t": 0.0, "t_eff": 0.0}
+        hac_lag = max(H - 1, stats.nw_lag(net.size)) if net.size >= 2 else 0
+        hac = (
+            stats.t_stat_sharpe_hac(net, lag=hac_lag)
+            if net.size >= 2
+            else {"t": 0.0, "t_eff": 0.0}
+        )
         t_net = float(hac["t"])
-        t_eff = float(hac["t_eff"])
         T = int(net.size)
+        t_eff_raw = float(hac["t_eff"])
+        t_eff = (
+            min(t_eff_raw, float(T))
+            if math.isfinite(t_eff_raw) and t_eff_raw > 0.0
+            else 0.0
+        )
         sr_bar = sr_ann / math.sqrt(cfg.BARS_PER_YEAR) if net.size >= 2 else 0.0
         n_stratum, v_stratum = self.ledger.stratum_stats(scope_id, family=fam)
         n_eff, rho_bar, epoch, neff_method, neff_detail = self._admission_n_eff(
@@ -643,6 +684,7 @@ class GauntletRunner:
             pbo=pbo,
             pbo_max=cfg.S4_PBO_MAX,
             use_hac=True,
+            hac_lag=hac_lag if net.size >= 2 else None,
         )
         passed = bool(verdict["pass"])
         return StageResult(
@@ -814,6 +856,7 @@ class GauntletRunner:
         # pass).
         if full_prices is not None and full_spread_returns is not None:
             s5_scope = cfg.s5_scope_for(scope_id)
+            self.ledger.update_var_stat(s5_scope, family=fam)
             s5 = self.run_s5(
                 trial_id,
                 full_prices=full_prices,
@@ -893,12 +936,18 @@ class GauntletRunner:
         H = W if hold_bars is None else int(hold_bars)
         P = np.asarray(prices, float)
         mask = s5stats.delist_mask(P, delist_idx)
-        T_valid = min(P.shape[0], max(s5stats.leading_valid_window(mask), 0))
-        P_clean = P[:T_valid] if T_valid >= 2 else P
+        v_start, v_end = s5stats.valid_window_slice(mask)
+        T_valid = max(v_end - v_start, 0)
+        P_clean = P[v_start:v_end] if T_valid >= 2 else P[:0]
+        mask_clean = mask[v_start:v_end] if T_valid >= 2 else mask[:0]
         rm_clean = (
             None
             if market_returns is None
-            else np.asarray(market_returns, float)[: P_clean.shape[0]]
+            else (
+                np.asarray(market_returns, float)[v_start:v_end]
+                if T_valid >= 2
+                else np.asarray(market_returns, float)[:0]
+            )
         )
 
         results: list[StageResult] = []
@@ -911,29 +960,51 @@ class GauntletRunner:
                     on_stage(sr)
 
         # S0: real-data sanity + optional planted fixture calibration
+        # Strictly allowlist non-directional metadata on persisted/emitted detail.
         s0_raw = adapter.s0_calibrate(
-            prices=P,
-            market_returns=market_returns,
+            prices=P_clean,
+            market_returns=rm_clean,
             lag_bars=W,
             hold_bars=H,
             formation=formation,
             step=step,
-            delist_idx=delist_idx,
+            delist_idx=None,
             gamma_true=gamma_true,
         )
+        _s0_public_keys = (
+            "passed",
+            "bars_ok",
+            "var_ok",
+            "stale_ok",
+            "gamma_ok",
+            "valid_bars",
+            "min_bars",
+            "sigma_leader",
+            "sigma_follower",
+            "stale_ratio_leader",
+            "stale_ratio_follower",
+            "lag_bars",
+            "hold_bars",
+            "n_obs",
+        )
+        s0_detail = {
+            k: s0_raw["detail"][k]
+            for k in _s0_public_keys
+            if k in s0_raw["detail"]
+        }
         s0 = StageResult(
             "s0",
             "pass" if s0_raw["passed"] else "fail",
             statistic=s0_raw["statistic"],
             threshold=s0_raw["threshold"],
-            detail=s0_raw["detail"],
+            detail=s0_detail,
         )
         _record_and_emit(s0)
         if s0.status == "fail":
             return self._verdict(trial_id, results, killed_at="s0")
 
         # Demeaned pre-delist returns for S1 and S2
-        r_valid = s5stats.valid_returns(P_clean, None, mask[: P_clean.shape[0]])
+        r_valid = s5stats.valid_returns(P_clean, None, mask_clean)
         ra_tilde = ll.demean_returns(r_valid[:, 0], rm_clean)
         rb_tilde = ll.demean_returns(r_valid[:, 1], rm_clean)
 
@@ -986,7 +1057,7 @@ class GauntletRunner:
         if s2.status == "fail":
             return self._verdict(trial_id, results, killed_at="s2")
 
-        # S4 (scored, HAC mandatory, market-neutralized gating)
+        # S4 (scored, HAC mandatory, market-neutralized gating on OOS slice)
         wf = adapter.s4_walk_forward(
             P_clean,
             market_returns=rm_clean,
@@ -997,18 +1068,26 @@ class GauntletRunner:
             step=step,
             half_spreads=half_spreads,
         )
-        net = wf["net"]
+        net = wf["net_oos"]
+        net_fin = net[np.isfinite(net)]
+        hac_lag_s4 = max(H - 1, stats.nw_lag(net_fin.size)) if net_fin.size >= 2 else None
         s4 = self.run_s4(
-            trial_id, net, scope_id, p_perm=s2.p_value, use_hac=True
+            trial_id,
+            net_fin,
+            scope_id,
+            p_perm=s2.p_value,
+            use_hac=True,
+            hac_lag=hac_lag_s4,
         )
         # Record unhedged diagnostic alongside market-neutralized primary score
-        raw_net = wf["raw_net"]
+        raw_net = wf["raw_net_oos"]
         raw_fin = raw_net[np.isfinite(raw_net)]
+        raw_hac_lag = max(H - 1, stats.nw_lag(raw_fin.size)) if raw_fin.size >= 2 else None
         s4.detail["unhedged_sr_ann"] = (
             stats.sharpe_ratio(raw_fin) if raw_fin.size >= 2 else 0.0
         )
         s4.detail["unhedged_t_net"] = (
-            float(stats.t_stat_sharpe_hac(raw_fin)["t"])
+            float(stats.t_stat_sharpe_hac(raw_fin, lag=raw_hac_lag)["t"])
             if raw_fin.size >= 2
             else 0.0
         )
@@ -1018,6 +1097,36 @@ class GauntletRunner:
         _record_and_emit(s4)
         self.ledger.update_var_stat(scope_id, family="lead_lag")
         s4_bar_met = v42.s4_passed(s4.detail, scope_id)
+        s4_score = {
+            k: s4.detail.get(k)
+            for k in (
+                "sr_ann",
+                "t_net",
+                "t_eff",
+                "min_trl",
+                "T",
+                "tau_cal",
+                "s4_bar_met",
+                "use_hac",
+            )
+        }
+
+        # Owner Decision #5 (2026-11-26): Bronze anti-flood guard for lead_lag.
+        # Because S1 and S2 both test |t_HAC(gamma_hat)|, minting Bronze requires
+        # p_perm <= 0.01 at S2 AND net SR > 0 at S4; otherwise kill honestly
+        # (recorded in multiplicity ledger, zero cards minted).
+        bronze_ok = (
+            s2.p_value is not None
+            and math.isfinite(float(s2.p_value))
+            and float(s2.p_value) <= cfg.LEAD_LAG_BRONZE_P_MAX
+            and math.isfinite(float(s4.detail["sr_ann"]))
+            and float(s4.detail["sr_ann"]) > cfg.LEAD_LAG_BRONZE_SR_MIN
+        )
+        if not bronze_ok:
+            v_kill = self._verdict(trial_id, results, killed_at="bronze_floor_not_met")
+            v_kill["current_abs_z"] = wf["current_abs_z"]
+            v_kill["s4_score"] = s4_score
+            return v_kill
 
         # S3: strictly isolated ("lead_lag", scope_id) stratum
         sr_bar = s4.detail["sr_ann"] / np.sqrt(cfg.BARS_PER_YEAR)
@@ -1033,20 +1142,6 @@ class GauntletRunner:
         )
         _record_and_emit(s3)
         s3_pass = s3.status == "pass"
-
-        s4_score = {
-            k: s4.detail.get(k)
-            for k in (
-                "sr_ann",
-                "t_net",
-                "t_eff",
-                "min_trl",
-                "T",
-                "tau_cal",
-                "s4_bar_met",
-                "use_hac",
-            )
-        }
 
         if not s4_bar_met or not s3_pass:
             cls = v42.survivor_class_for(
@@ -1070,6 +1165,8 @@ class GauntletRunner:
 
         # Automatic S5 at registry_depth when full_prices is provided
         if full_prices is not None:
+            s5_scope = cfg.s5_scope_for(scope_id)
+            self.ledger.update_var_stat(s5_scope, family="lead_lag")
             s5 = self.run_s5_lead_lag(
                 trial_id,
                 full_prices=full_prices,
@@ -1082,10 +1179,11 @@ class GauntletRunner:
                 delist_idx=delist_idx,
                 s2_B=s2_B,
                 seed=self.seed,
+                scope_id=s5_scope,
                 half_spreads=half_spreads,
             )
             _record_and_emit(s5)
-            self.ledger.update_var_stat("registry_depth", family="lead_lag")
+            self.ledger.update_var_stat(s5_scope, family="lead_lag")
             cls = s5.detail["survivor_class"]
             self.ledger.decide(trial_id, "survivor", cls)
             card_id = self._maybe_mint_card(

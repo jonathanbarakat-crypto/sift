@@ -208,54 +208,96 @@ class Ledger:
         # Multi-family stratum isolation (docs/lead-lag-family-spec.md §5):
         # legacy ledgers keyed stratum_stats by (scope_id) and stratum_epoch by
         # (scope_id, epoch). Recreate with PRIMARY KEY (family, scope_id[, epoch])
-        # and migrate all existing rows under family='pairs' without dropping data.
+        # inside an atomic BEGIN IMMEDIATE transaction, backfill existing rows
+        # under family='pairs', and recompute per-(family, scope_id) stats from
+        # trial/stage_result when trial rows exist.
         ss_cols = {r[1] for r in self.con.execute(
             "PRAGMA table_info(stratum_stats)").fetchall()}
-        if ss_cols and "family" not in ss_cols:
-            self.con.execute(
-                "ALTER TABLE stratum_stats RENAME TO _stratum_stats_legacy")
-            self.con.execute(
-                "CREATE TABLE stratum_stats ("
-                " family TEXT NOT NULL DEFAULT 'pairs',"
-                " scope_id TEXT NOT NULL,"
-                " n_trials INTEGER NOT NULL,"
-                " var_stat REAL NOT NULL,"
-                " updated_at REAL NOT NULL,"
-                " PRIMARY KEY (family, scope_id))"
-            )
-            self.con.execute(
-                "INSERT INTO stratum_stats (family, scope_id, n_trials, var_stat, updated_at)"
-                " SELECT 'pairs', scope_id, n_trials, var_stat, updated_at"
-                " FROM _stratum_stats_legacy"
-            )
-            self.con.execute("DROP TABLE _stratum_stats_legacy")
         se_cols = {r[1] for r in self.con.execute(
             "PRAGMA table_info(stratum_epoch)").fetchall()}
-        if se_cols and "family" not in se_cols:
-            self.con.execute(
-                "ALTER TABLE stratum_epoch RENAME TO _stratum_epoch_legacy")
-            self.con.execute(
-                "CREATE TABLE stratum_epoch ("
-                " family TEXT NOT NULL DEFAULT 'pairs',"
-                " scope_id TEXT NOT NULL,"
-                " epoch INTEGER NOT NULL,"
-                " n_eff_raw INTEGER NOT NULL,"
-                " n_eff REAL NOT NULL,"
-                " rho_bar REAL NOT NULL,"
-                " method TEXT NOT NULL,"
-                " detail_json TEXT NOT NULL,"
-                " frozen_at REAL NOT NULL,"
-                " PRIMARY KEY (family, scope_id, epoch))"
-            )
-            self.con.execute(
-                "INSERT INTO stratum_epoch"
-                " (family, scope_id, epoch, n_eff_raw, n_eff, rho_bar,"
-                "  method, detail_json, frozen_at)"
-                " SELECT 'pairs', scope_id, epoch, n_eff_raw, n_eff, rho_bar,"
-                "  method, detail_json, frozen_at"
-                " FROM _stratum_epoch_legacy"
-            )
-            self.con.execute("DROP TABLE _stratum_epoch_legacy")
+        need_ss_mig = bool(ss_cols and "family" not in ss_cols)
+        need_se_mig = bool(se_cols and "family" not in se_cols)
+        if need_ss_mig or need_se_mig:
+            if self.con.in_transaction:
+                self.con.commit()
+            self.con.execute("BEGIN IMMEDIATE")
+            try:
+                if need_ss_mig:
+                    self.con.execute(
+                        "ALTER TABLE stratum_stats RENAME TO _stratum_stats_legacy"
+                    )
+                    self.con.execute(
+                        "CREATE TABLE stratum_stats ("
+                        " family TEXT NOT NULL DEFAULT 'pairs',"
+                        " scope_id TEXT NOT NULL,"
+                        " n_trials INTEGER NOT NULL,"
+                        " var_stat REAL NOT NULL,"
+                        " updated_at REAL NOT NULL,"
+                        " PRIMARY KEY (family, scope_id))"
+                    )
+                    self.con.execute(
+                        "INSERT INTO stratum_stats"
+                        " (family, scope_id, n_trials, var_stat, updated_at)"
+                        " SELECT 'pairs', scope_id, n_trials, var_stat, updated_at"
+                        " FROM _stratum_stats_legacy"
+                    )
+                    self.con.execute("DROP TABLE _stratum_stats_legacy")
+                    # Recompute per-(family, scope_id) stats for all strata
+                    # that already have recorded trials in the ledger.
+                    now = time.time()
+                    pairs_in_trial = self.con.execute(
+                        "SELECT DISTINCT family, scope_id FROM trial"
+                    ).fetchall()
+                    for prow in pairs_in_trial:
+                        fam_v = str(prow["family"])
+                        scp_v = str(prow["scope_id"])
+                        n_v = self.con.execute(
+                            "SELECT COUNT(*) FROM trial WHERE family=? AND scope_id=?",
+                            (fam_v, scp_v),
+                        ).fetchone()[0]
+                        vals_v = [
+                            r[0] / _BARS_PER_YEAR_SQRT
+                            for r in self.con.execute(
+                                "SELECT sr.statistic FROM stage_result sr JOIN trial t"
+                                " ON sr.trial_id = t.trial_id"
+                                " WHERE t.family=? AND t.scope_id=? AND sr.stage='s4'"
+                                " AND sr.statistic IS NOT NULL",
+                                (fam_v, scp_v),
+                            ).fetchall()
+                        ]
+                        var_v = sample_variance(vals_v)
+                        self._write_stratum(scp_v, n_v, var_v, now, family=fam_v)
+                if need_se_mig:
+                    self.con.execute(
+                        "ALTER TABLE stratum_epoch RENAME TO _stratum_epoch_legacy"
+                    )
+                    self.con.execute(
+                        "CREATE TABLE stratum_epoch ("
+                        " family TEXT NOT NULL DEFAULT 'pairs',"
+                        " scope_id TEXT NOT NULL,"
+                        " epoch INTEGER NOT NULL,"
+                        " n_eff_raw INTEGER NOT NULL,"
+                        " n_eff REAL NOT NULL,"
+                        " rho_bar REAL NOT NULL,"
+                        " method TEXT NOT NULL,"
+                        " detail_json TEXT NOT NULL,"
+                        " frozen_at REAL NOT NULL,"
+                        " PRIMARY KEY (family, scope_id, epoch))"
+                    )
+                    self.con.execute(
+                        "INSERT INTO stratum_epoch"
+                        " (family, scope_id, epoch, n_eff_raw, n_eff, rho_bar,"
+                        "  method, detail_json, frozen_at)"
+                        " SELECT 'pairs', scope_id, epoch, n_eff_raw, n_eff, rho_bar,"
+                        "  method, detail_json, frozen_at"
+                        " FROM _stratum_epoch_legacy"
+                    )
+                    self.con.execute("DROP TABLE _stratum_epoch_legacy")
+                self.con.commit()
+            except Exception:
+                if self.con.in_transaction:
+                    self.con.rollback()
+                raise
 
     def __enter__(self) -> "Ledger":
         return self
@@ -483,21 +525,52 @@ class Ledger:
         _deck_stratum_variance). Computed strictly within (family, scope_id) —
         never pooled across families or scopes.
         """
-        vals = [
-            r[0] / _BARS_PER_YEAR_SQRT
-            for r in self.con.execute(
-                "SELECT sr.statistic FROM stage_result sr JOIN trial t"
-                " ON sr.trial_id = t.trial_id"
-                " WHERE t.family=? AND t.scope_id=? AND sr.stage='s4'"
-                " AND sr.statistic IS NOT NULL",
+        if scope_id == "registry_depth":
+            vals = [
+                r[0] / _BARS_PER_YEAR_SQRT
+                for r in self.con.execute(
+                    "SELECT sr.statistic FROM stage_result sr JOIN trial t"
+                    " ON sr.trial_id = t.trial_id"
+                    " WHERE t.family=? AND t.scope_id NOT LIKE 'synthetic_%'"
+                    " AND sr.stage='s4' AND sr.statistic IS NOT NULL",
+                    (family,),
+                ).fetchall()
+            ]
+            n = self.con.execute(
+                "SELECT COUNT(*) FROM trial WHERE family=? AND scope_id NOT LIKE 'synthetic_%'",
+                (family,),
+            ).fetchone()[0]
+        elif scope_id == "synthetic_registry_depth":
+            vals = [
+                r[0] / _BARS_PER_YEAR_SQRT
+                for r in self.con.execute(
+                    "SELECT sr.statistic FROM stage_result sr JOIN trial t"
+                    " ON sr.trial_id = t.trial_id"
+                    " WHERE t.family=? AND t.scope_id LIKE 'synthetic_%'"
+                    " AND sr.stage='s4' AND sr.statistic IS NOT NULL",
+                    (family,),
+                ).fetchall()
+            ]
+            n = self.con.execute(
+                "SELECT COUNT(*) FROM trial WHERE family=? AND scope_id LIKE 'synthetic_%'",
+                (family,),
+            ).fetchone()[0]
+        else:
+            vals = [
+                r[0] / _BARS_PER_YEAR_SQRT
+                for r in self.con.execute(
+                    "SELECT sr.statistic FROM stage_result sr JOIN trial t"
+                    " ON sr.trial_id = t.trial_id"
+                    " WHERE t.family=? AND t.scope_id=? AND sr.stage='s4'"
+                    " AND sr.statistic IS NOT NULL",
+                    (family, scope_id),
+                ).fetchall()
+            ]
+            n = self.con.execute(
+                "SELECT COUNT(*) FROM trial WHERE family=? AND scope_id=?",
                 (family, scope_id),
-            ).fetchall()
-        ]
+            ).fetchone()[0]
         v = sample_variance(vals)
-        n = self.con.execute(
-            "SELECT COUNT(*) FROM trial WHERE family=? AND scope_id=?",
-            (family, scope_id),
-        ).fetchone()[0]
         self._write_stratum(scope_id, n, v, time.time(), family=family)
         db.maybe_commit(self.con)
 

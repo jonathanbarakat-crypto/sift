@@ -210,7 +210,8 @@ def live_re_evaluator(live_returns_fn, *, seed: int = 0,
         end = int(r.size)
         start = max(0, end - WINDOW_BARS)
         ws = _window_stats(r, start=start, end=end,
-                           n_stratum=n, v_stratum=v, seed=seed, s2_B=s2_B)
+                           n_stratum=n, v_stratum=v, seed=seed, s2_B=s2_B,
+                           family=card.family)
         # map the window evidence through the pre-registered bars, highest
         # tier whose bar the window meets (fail-closed on None)
         if meets_tier_bar(ws, "platinum"):
@@ -266,47 +267,85 @@ class WindowStats:
     p_perm: float | None
 
 
+def _lead_lag_block_signflip_p(
+    returns: np.ndarray, *, lag: int, B: int, seed: int
+) -> float:
+    """Block sign-flip randomization null on net returns using ``|t_HAC|``.
+
+    Preserves volatility clustering and within-block serial dependence while
+    testing zero expected return symmetrically for directed ``lead_lag`` cards
+    without misapplying pairs mean-reversion statistics.
+    """
+    r = np.asarray(returns, float)
+    T = r.size
+    obs = abs(float(gstats.t_stat_sharpe_hac(r, lag=lag)["t"]))
+    if not math.isfinite(obs):
+        return 1.0
+    b_len = gstats.block_length(T)
+    rng = np.random.Generator(np.random.PCG64(int(seed)))
+    n_blocks = (T + b_len - 1) // b_len
+    ge = 0
+    for _ in range(int(B)):
+        signs = rng.choice((-1.0, 1.0), size=n_blocks)
+        flipped = r * np.repeat(signs, b_len)[:T]
+        t_b = abs(float(gstats.t_stat_sharpe_hac(flipped, lag=lag)["t"]))
+        if math.isfinite(t_b) and t_b >= obs:
+            ge += 1
+    return float((1.0 + ge) / (int(B) + 1.0))
+
+
 def _window_stats(returns: np.ndarray, *, start: int, end: int,
                   n_stratum: int, v_stratum: float, seed: int,
-                  s2_B: int) -> WindowStats:
+                  s2_B: int, family: str = "pairs",
+                  hac_lag: int | None = None) -> WindowStats:
     """Compute the pre-registered stats on bars [start, end) of the
-    live window, exactly as the mint-time gauntlet computes them:
+    live window, dispatching by strategy ``family``:
 
-    - S2 block-permutation p on the window's spread returns (PCG64-seeded,
-      same as S2: `block_permutation_null`);
-    - S4 walk-forward net returns at full depth -> |t_net| (t_stat_sharpe);
+    - ``pairs``: S2 block-permutation p on ``mean_reversion_stat`` + IID ``t_stat_sharpe``.
+    - ``lead_lag``: block sign-flip permutation p on ``|t_HAC|`` + ``t_stat_sharpe_hac``
+      and ``T_eff = min(effective_sample_size, T)`` forwarded to DSR context.
+
     - S3-style DSR with the CURRENT stratum denominator — recorded as
       current-stratum context for the HEALTH ratio only; per #170 it is
       NEVER used by meets_tier_bar (the tier bar is raw, N-independent).
 
-    Deterministic for a given (returns, window, seed, s2_B, stratum).
+    Deterministic for a given (returns, window, seed, s2_B, stratum, family).
 
     NOTE on the t component (soundness #5): `t_net_full` here is the RAW t
-    of the WINDOW (t_stat_sharpe on [start, end)), which scales with
-    sqrt(T_window) and therefore must NOT be compared against the raw
-    full-depth mint bar (e.g. PLATINUM_T_NET = 4.0 at MINT_T_FULL = 4032
-    bars). meets_tier_bar rescales the bar by sqrt(T_window / MINT_T_FULL)
-    via window_t_hurdle, making the comparison window-length invariant
-    (equivalently: annualized Sharpe — platinum annSR >= 1.0, silver >=
-    0.75).
+    of the WINDOW (on [start, end)), which scales with sqrt(T_window) and
+    therefore must NOT be compared against the raw full-depth mint bar
+    (e.g. PLATINUM_T_NET = 4.0 at MINT_T_FULL = 4032 bars). meets_tier_bar
+    rescales the bar by sqrt(T_window / MINT_T_FULL) via window_t_hurdle.
     """
     r = np.asarray(returns, float)[start:end]
     r = r[np.isfinite(r)]
     T = int(r.size)
     if T < 2:
         return WindowStats(start, end, None, None, None)
-    s2 = gstats.block_permutation_null(r, gstats.mean_reversion_stat,
-                                       B=s2_B, seed=seed)
-    p_perm = s2["p_perm"]
-    # full-depth walk-forward net on the window: use the window returns as
-    # the net series (costs already folded in by the caller when it built
-    # `returns`); t_net = t_stat_sharpe(net).
-    t_net = gstats.t_stat_sharpe(r) if T >= 2 else None
+    fam = str(family or "pairs").strip().lower()
     sr_ann = gstats.sharpe_ratio(r) if T >= 2 else 0.0
     sr_bar = sr_ann / math.sqrt(gcfg.BARS_PER_YEAR)
     skew, kurt = gstats.skew_kurt(r) if T >= 4 else (0.0, 3.0)
-    d = gstats.dsr(sr_bar, max(T, 2), max(n_stratum, 1), v_stratum,
-                   skew=skew, kurt=kurt)
+    if fam == "lead_lag":
+        L = gstats.nw_lag(T) if hac_lag is None else max(int(hac_lag), gstats.nw_lag(T))
+        p_perm = _lead_lag_block_signflip_p(r, lag=L, B=s2_B, seed=seed)
+        hac = gstats.t_stat_sharpe_hac(r, lag=L)
+        t_net = float(hac["t"])
+        t_eff_raw = float(hac["t_eff"])
+        t_eff_cap = (
+            min(t_eff_raw, float(T))
+            if math.isfinite(t_eff_raw) and t_eff_raw > 1.0
+            else None
+        )
+        d = gstats.dsr(sr_bar, max(T, 2), max(n_stratum, 1), v_stratum,
+                       skew=skew, kurt=kurt, t_eff=t_eff_cap)
+    else:
+        s2 = gstats.block_permutation_null(r, gstats.mean_reversion_stat,
+                                           B=s2_B, seed=seed)
+        p_perm = s2["p_perm"]
+        t_net = gstats.t_stat_sharpe(r) if T >= 2 else None
+        d = gstats.dsr(sr_bar, max(T, 2), max(n_stratum, 1), v_stratum,
+                       skew=skew, kurt=kurt)
     return WindowStats(start, end, d["dsr"], t_net, p_perm)
 
 
@@ -473,10 +512,10 @@ def live_window_evaluator(
         )
     trailing = _window_stats(live_returns, start=start, end=end,
                              n_stratum=n_stratum, v_stratum=v_stratum,
-                             seed=seed, s2_B=s2_B)
+                             seed=seed, s2_B=s2_B, family=card.family)
     preceding = _window_stats(live_returns, start=start - w, end=start,
                               n_stratum=n_stratum, v_stratum=v_stratum,
-                              seed=seed, s2_B=s2_B)
+                              seed=seed, s2_B=s2_B, family=card.family)
     if not meets_tier_bar(trailing, target):
         return LiveWindowEvidence(
             eligible=False,

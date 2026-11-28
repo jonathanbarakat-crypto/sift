@@ -81,9 +81,13 @@ def s4_passed(detail: dict, scope_id: str) -> bool:
     if sr_ann is None or t_net is None or min_trl is None or T is None:
         return False
     tau = cfg.tau_cal(scope_id)
-    sample_cap = detail.get("t_eff") if detail.get("use_hac") else T
-    if sample_cap is None:
-        return False
+    if detail.get("use_hac"):
+        raw_teff = detail.get("t_eff")
+        if raw_teff is None:
+            return False
+        sample_cap = min(float(raw_teff), float(T))
+    else:
+        sample_cap = float(T)
     return (sr_ann > cfg.S4_NET_SR_MIN) and (abs(t_net) >= tau) and (min_trl <= sample_cap)
 
 
