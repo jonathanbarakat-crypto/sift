@@ -41,7 +41,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
+import math
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -167,26 +167,12 @@ def deck_dedupe_key(scope_id: str, config: dict, data_vintage_hash: str) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def _default_secret() -> bytes:
-    """Server-side HMAC secret for deck ids (same posture as cards)."""
-    env = os.environ.get("SIFT_DECK_HMAC_SECRET")
-    if env:
-        return env.encode()
-    envf = os.environ.get("SIFT_CARD_HMAC_SECRET")
-    if envf:
-        return envf.encode()
-    path = Path(os.environ.get("SIFT_CARD_HMAC_SECRET_FILE", ".card-hmac-secret"))
-    if path.exists():
-        return path.read_bytes().strip()
-    if os.environ.get("SIFT_ENV", "dev") == "production":
-        raise RuntimeError(
-            "no deck HMAC secret configured in production: set SIFT_DECK_HMAC_SECRET"
-            " or SIFT_CARD_HMAC_SECRET — refusing to mint with an ephemeral secret"
-        )
-    import sys
-    print("WARNING: sift decks using ephemeral dev HMAC secret "
-          "(set SIFT_DECK_HMAC_SECRET for real deployments)", file=sys.stderr)
-    return b"sift-dev-ephemeral-secret-not-for-production"
+def _default_secret(data_dir: Path | None = None) -> bytes:
+    """Server-side HMAC secret for deck ids (delegates to shared card secret
+    loader so production fails closed and dev/test uses 0o600 persistence)."""
+    from sift.cards import _default_secret as _card_secret
+
+    return _card_secret(data_dir=data_dir, env_var="SIFT_DECK_HMAC_SECRET")
 
 
 @dataclass(frozen=True)
@@ -210,31 +196,35 @@ class Deck:
 
 def deck_rank_from_stats(dsr: float | None, t_net: float | None,
                          p_perm_corr: float | None, pbo: float | None,
-                         min_trl_ok: bool = True) -> str:
+                         min_trl_ok: bool = True,
+                         *,
+                         scope_id: str | None = None) -> str:
     """Deck ranking F D C B A S — DISTINCT from card tiers. Pure function of
     the pre-registered, ledger-recorded S6 stats only (never payment, never
-    chance). Missing stats never inflate: a None component fails its check.
-
-    - S:  DSR >= 0.99 AND |t_net| >= 4.0 AND p_corr <= 0.01 AND PBO <= 0.5
-    - A:  DSR >= 0.97 AND |t_net| >= 3.5 AND p_corr <= 0.02 AND PBO <= 0.5
-    - B:  DSR >= 0.95 AND |t_net| >= tau AND p_corr <= 0.05 AND PBO <= 0.5
-    - C:  S6 pass (net SR > 0, |t_net| >= tau, MinTRL <= T, PBO <= 0.5)
-    - D:  S6 pass on the research window only (amber telemetry)
-    - F:  no pass (or any missing stat)
-    Beta: the rank is amber telemetry only — never a performance claim.
-    """
+    chance). When `scope_id` is a v4.4 multi-horizon scope, |t_net| hurdles for
+    S/A/B (4.0 / 3.5 / 3.0) scale cleanly via `gcfg.horizon_t_hurdle`."""
     if dsr is None or t_net is None or p_perm_corr is None or pbo is None:
         return "F"
-    if not min_trl_ok or pbo > gcfg.S6_PBO_MAX:
+    if not (
+        math.isfinite(float(dsr))
+        and math.isfinite(float(t_net))
+        and math.isfinite(float(p_perm_corr))
+        and math.isfinite(float(pbo))
+    ):
         return "F"
-    if dsr >= 0.99 and abs(t_net) >= 4.0 and p_perm_corr <= 0.01:
+    if not min_trl_ok or float(pbo) > gcfg.S6_PBO_MAX:
+        return "F"
+    is_h = scope_id is not None and gcfg.is_horizon_scope(scope_id)
+    t_s = gcfg.horizon_t_hurdle(4.0, scope_id) if is_h else 4.0
+    t_a = gcfg.horizon_t_hurdle(3.5, scope_id) if is_h else 3.5
+    t_b = gcfg.horizon_t_hurdle(3.0, scope_id) if is_h else 3.0
+    abs_t = abs(float(t_net))
+    if float(dsr) >= 0.99 and abs_t >= t_s and float(p_perm_corr) <= 0.01:
         return "S"
-    if dsr >= 0.97 and abs(t_net) >= 3.5 and p_perm_corr <= 0.02:
+    if float(dsr) >= 0.97 and abs_t >= t_a and float(p_perm_corr) <= 0.02:
         return "A"
-    if dsr >= 0.95 and abs(t_net) >= 3.0 and p_perm_corr <= 0.05:
+    if float(dsr) >= 0.95 and abs_t >= t_b and float(p_perm_corr) <= 0.05:
         return "B"
-    # C/D split is decided by the caller (production vs research window);
-    # the pure function returns C for any pass below B.
     return "C"
 
 
@@ -263,17 +253,20 @@ class DeckRegistry:
             self.con = db.connect(self.db_path)
             self._owns_con = True
         self.con.executescript(_SCHEMA_SQL)
-        cols = {r[1] for r in self.con.execute("PRAGMA table_info(deck)").fetchall()}
-        if "horizon" not in cols:
-            self.con.execute(
-                "ALTER TABLE deck ADD COLUMN horizon TEXT NOT NULL DEFAULT 'mixed'"
-            )
-        if "effective_horizon_years" not in cols:
-            self.con.execute(
-                "ALTER TABLE deck ADD COLUMN effective_horizon_years INTEGER"
-            )
-        db.maybe_commit(self.con)
-        self._secret = secret if secret is not None else _default_secret()
+        with db.transaction(self.con):
+            cols = {r[1] for r in self.con.execute("PRAGMA table_info(deck)").fetchall()}
+            if "horizon" not in cols:
+                self.con.execute(
+                    "ALTER TABLE deck ADD COLUMN horizon TEXT NOT NULL DEFAULT 'mixed'"
+                )
+            if "effective_horizon_years" not in cols:
+                self.con.execute(
+                    "ALTER TABLE deck ADD COLUMN effective_horizon_years INTEGER"
+                )
+        data_dir = self.db_path.parent if str(self.db_path) != ":memory:" else None
+        self._secret = (
+            secret if secret is not None else _default_secret(data_dir=data_dir)
+        )
 
     def __enter__(self) -> "DeckRegistry":
         return self
@@ -419,6 +412,7 @@ class DeckRegistry:
                 detail.get("dsr"), detail.get("t_net"),
                 detail.get("p_perm_corr", detail.get("p_perm")), detail.get("pbo"),
                 min_trl_ok=bool(detail.get("min_trl_ok", True)),
+                scope_id=detail.get("effective_scope_id") or deck.scope_id,
             )
             if rank == "F":
                 # passed the S6 bar but below the B evidence bar -> C

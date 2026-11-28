@@ -152,12 +152,30 @@ class DeckService:
         """Register a ranked deck: deterministic top-K unique-connection
         membership in the bucket, dedupe on (scope, bucket config, vintage)."""
         _require_flag(owner_handle)
+        hb = str(bucket.get("horizon", gcfg.DECK_HORIZON_MIXED)).strip().lower()
+        is_h_scope = gcfg.is_horizon_scope(scope_id)
+        if hb in gcfg.DECK_HORIZON_YEARS and is_h_scope:
+            exp_h = gcfg.horizon_years(scope_id)
+            if exp_h != gcfg.DECK_HORIZON_YEARS[hb]:
+                raise DeckError(
+                    f"pure horizon bucket {hb!r} does not align with scope_id {scope_id!r}"
+                )
         if pool is None:
             pool = self.cards.all_cards()
+        if is_h_scope:
+            is_synth_deck = str(scope_id).startswith("synthetic_")
+            pool = [
+                c for c in pool
+                if c.horizon_years is not None
+                and gcfg.is_horizon_scope(c.scope_id)
+                and (str(c.scope_id).startswith("synthetic_") == is_synth_deck)
+            ]
         members = ranked_membership(pool, bucket, sector_of=sector_of)
         by_id = {c.card_id: c for c in pool}
         member_cards = [by_id[cid] for cid in members if cid in by_id]
         eff_h = _effective_horizon_for_cards(member_cards)
+        if is_h_scope and eff_h is None:
+            raise DeckError("horizon-scoped deck requires member cards with non-null horizon_years")
         return self.decks.register_ranked(
             scope_id=scope_id, config=bucket, member_card_ids=members,
             owner_handle=owner_handle, data_vintage_hash=data_vintage_hash,
@@ -171,10 +189,21 @@ class DeckService:
         unshareable). Enforces v4.4 §5.1 no-duplicate-connection across
         horizons (fail closed with DeckError)."""
         _require_flag(owner_handle)
+        is_h_scope = gcfg.is_horizon_scope(scope_id)
+        is_synth_deck = str(scope_id).startswith("synthetic_")
         seen_conn: set[str] = set()
         member_cards: list[Card] = []
         for cid in sorted(set(member_card_ids)):
             card = self.cards.assert_owned(cid, owner_handle)  # non-transferable
+            if is_h_scope:
+                if card.horizon_years is None or not gcfg.is_horizon_scope(card.scope_id):
+                    raise DeckError(
+                        f"horizon-scoped deck requires horizon_years on member card {cid!r}"
+                    )
+                if str(card.scope_id).startswith("synthetic_") != is_synth_deck:
+                    raise DeckError(
+                        f"cannot mix synthetic and warehouse cards in deck {scope_id!r}"
+                    )
             if card.connection_key is not None:
                 if card.connection_key in seen_conn:
                     raise DeckError(
@@ -184,6 +213,8 @@ class DeckService:
                 seen_conn.add(card.connection_key)
             member_cards.append(card)
         eff_h = _effective_horizon_for_cards(member_cards)
+        if is_h_scope and eff_h is None:
+            raise DeckError("horizon-scoped deck requires member cards with non-null horizon_years")
         return self.decks.register_custom(
             scope_id=scope_id, member_card_ids=member_card_ids,
             owner_handle=owner_handle, data_vintage_hash=data_vintage_hash,
@@ -229,6 +260,21 @@ class DeckService:
             raise DeckError(
                 f"component_returns must be (T, K={len(member_ids)})"
             )
+        if not np.all(np.isfinite(R)):
+            raise DeckError("component_returns contains non-finite cells")
+        orig_R_T = int(R.shape[0])
+        if prices is not None:
+            p_arr = np.asarray(prices, float)
+            if p_arr.ndim not in (1, 2) or p_arr.shape[0] != orig_R_T:
+                raise DeckError(
+                    f"prices row count {p_arr.shape[0] if p_arr.ndim >= 1 else 0} "
+                    f"does not match component_returns {orig_R_T}"
+                )
+            if not np.all(np.isfinite(p_arr)):
+                raise DeckError("prices contains non-finite cells")
+            prices_use: np.ndarray | None = p_arr
+        else:
+            prices_use = None
         # v4.4 §5.3: resolve effective common horizon across member cards.
         # For mixed decks (or pure-horizon decks), align R (and prices) to the
         # trailing common overlap window T_eff and evaluate S6 against that
@@ -242,25 +288,32 @@ class DeckService:
                 except Exception:  # noqa: BLE001
                     pass
             eff_h = _effective_horizon_for_cards(mcards)
+        if gcfg.is_horizon_scope(deck.scope_id) and eff_h is None:
+            raise DeckError("horizon-scoped deck cannot run S6 with effective_horizon_years=None")
         effective_scope_id = (
             gcfg.horizon_scope_for_years(eff_h)
             if eff_h in gcfg.HORIZON_SCOPE_FOR_YEARS
             else None
         )
+        if effective_scope_id is not None and gcfg.is_horizon_scope(deck.scope_id):
+            if str(deck.scope_id).startswith("synthetic_"):
+                effective_scope_id = f"synthetic_horizon_{int(eff_h)}y"
         cscv_s = (
             gcfg.horizon_cscv_s(effective_scope_id)
             if effective_scope_id is not None
             else 16
         )
-        prices_use = prices
         if effective_scope_id is not None:
             t_eff = gcfg.scope_T(effective_scope_id)
+            if R.shape[0] < t_eff:
+                raise DeckError(
+                    f"insufficient component_returns depth {R.shape[0]} < required "
+                    f"{t_eff} for {effective_scope_id}"
+                )
             if R.shape[0] > t_eff:
                 R = R[-t_eff:]
                 if prices_use is not None:
-                    p_arr = np.asarray(prices_use, float)
-                    if p_arr.shape[0] > t_eff:
-                        prices_use = p_arr[-t_eff:]
+                    prices_use = prices_use[-t_eff:]
         # realistic per-name half-spreads from the data (two pre-registered
         # proxies: max(liquidity_concentration, dispersion, floor); keep the
         # 100 bps conservative bound as fallback when no usable evidence)

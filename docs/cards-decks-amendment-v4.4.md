@@ -74,7 +74,7 @@ All four card tiers (`bronze`, `silver`, `gold`, `platinum`) are achievable at e
 Why isn't a constant raw $|t|$ hurdle sufficient across horizons? Although raw $t = \widehat{\text{SR}}\sqrt{Y}$ already demands higher annualized Sharpe on shorter windows, raw $t$ ignores **prior skepticism** (the overwhelming majority of candidate pairs have true net Sharpe near zero). Shrinkage toward zero impacts shorter samples more strongly than longer samples.
 
 **Model:**
-1. **Sampling likelihood** (daily returns over $Y = T / 252$ years; non-normal skew/kurtosis is enforced separately via `MinTRL <= T` and PSR/DSR):
+1. **Sampling likelihood** (daily returns over $Y = T / 252$ years; non-normality and positive serial correlation are guarded jointly in S4 via `sharpe_t_nonnormal_hac` (`t_net_robust`), `MinTRL <= min(T_eff, T)`, and PSR/DSR):
    $$\widehat{\text{SR}} \mid \theta \;\sim\; \mathcal{N}\!\left(\theta,\; \frac{1}{Y}\right), \qquad t_Y = \widehat{\text{SR}}\sqrt{Y}$$
 2. **Pre-registered Normal prior** over candidate true annualized Sharpe $\theta$:
    $$\theta \;\sim\; \mathcal{N}\!\left(0,\; \sigma_0^2\right), \qquad \sigma_0 = 0.50 \implies Y_0 = \frac{1}{\sigma_0^2} = 4.0\text{ years}$$
@@ -104,18 +104,18 @@ Notice that shorter horizons also demand a **higher posterior shrunk Sharpe** (e
 
 ### 3.2 In-Horizon Gauntlet Upgrades (S4 + S3 + Reframed S5)
 
-Pipeline execution order remains `S0 → S1 → S2 → S4 → S3`.
+Pipeline execution order remains `S0 → S1 → S2 → S4 → S3` identically across both `pairs` and `lead_lag`.
 
-1. **S0–S2 (Kill gates — unchanged):** S0 calibration, S1 discovery screen (`|t| >= 2.0`), S2 block-permutation null (`p_perm <= 0.05`, $B = 1000$, PCG64, block $\lceil T^{1/3} \rceil$). S0–S2 failures are killed and mint nothing.
-2. **S4 (Scored walk-forward + In-Horizon CSCV PBO + Sub-Window Consistency):**
-   S4 remains a **scored stage** (not a binary kill), computing three evidence checks on the trial's own horizon window $T$:
-   - **Walk-forward bar:** `net SR > 0`, `|t_net| >= t_hurdle(3.0, Y)`, `MinTRL <= T`.
-   - **In-horizon CSCV PBO:** computed over the pre-registered `S5_VARIANT_GRID` on the horizon's delist-safe window using horizon-matched $S \in \{10, 12, 16, 16\}$. Requirement: `pbo <= 0.5` (fails closed if `None`).
-   - **Sub-window consistency (anti-fluke check):** partition the horizon's walk-forward net returns into **5 equal contiguous blocks** (`5×1y`, `5×2y`, `5×3y`, `5×5y`). Let $n_{\text{pos}}$ be the count of blocks with strictly positive cumulative net return, and let
+1. **S0–S2 (Kill gates — unchanged):** S0 calibration, S1 discovery screen (`|t| >= 2.0`), S2 block-permutation null (`p_perm <= 0.05`, $B = 1000$, PCG64, block $\lceil T^{1/3} \rceil$). Evaluated strictly on the trailing post-warmup discovery window (up to `max_formation` extra warmup bars are pre-fetched strictly for S4 formation/CSCV). S0–S2 failures are killed and mint nothing.
+2. **S4 (Scored walk-forward + Non-Normal/HAC $t_{\text{robust}}$ + In-Horizon CSCV PBO + Sub-Window Consistency):**
+   S4 remains a **scored stage** (not a binary kill), computing three evidence checks on the trial's own post-warmup horizon window $T$:
+   - **Walk-forward bar:** `net SR > 0`, `|t_net_robust| >= t_hurdle(3.0, Y)` where $t_{\text{net,robust}} = t_{\text{IID}} / \sqrt{\max(1, 1 - g_3 \widehat{\text{SR}} + \frac{g_4 - 1}{4}\widehat{\text{SR}}^2) \cdot \max(1, S/\gamma_0)}$ (non-normal Mertens variance + one-sided Andrews Newey–West HAC deflation; never inflates under negative autocorrelation), and `MinTRL <= min(T_eff, T)`.
+   - **In-horizon CSCV PBO:** computed over the family's horizon-aware pre-registered variant grid (`s4_variant_grid` / `s4_variant_grid_lead_lag`, replacing `step=252` with `step=90` on `5Y` so rebalance `step <= b` even after warmup trimming) using horizon-matched $S \in \{10, 12, 16, 16\}$ and leading `max(warmup_bars, max_formation)` warmup rows trimmed before Block 0. Requirement: `pbo <= 0.5` (fails closed if `None`).
+   - **Sub-window consistency (anti-fluke check):** partition the horizon's post-warmup finite walk-forward net returns into **5 equal contiguous blocks** (`5×1y`, `5×2y`, `5×3y`, `5×5y`; failing closed on any non-finite element). Let $n_{\text{pos}}$ be the count of blocks with strictly positive cumulative net return, require total cumulative return $\sum_{k=1}^{5} R_k > 0$, and let
      $$s_{\max} = \frac{\max_k \max(R_k, 0)}{\sum_{k=1}^{5} \max(R_k, 0)}$$
      be the largest single-block share of positive cumulative net return ($1.0$ if denominator is $0$).
-     - **Silver / Gold consistency bar (`consistency_silver_ok`):** $n_{\text{pos}} \ge 3$ AND $s_{\max} \le 0.60$.
-     - **Platinum consistency bar (`consistency_platinum_ok`):** $n_{\text{pos}} \ge 4$ AND $s_{\max} \le 0.50$.
+     - **Silver / Gold consistency bar (`consistency_silver_ok`):** $\sum R_k > 0$, $n_{\text{pos}} \ge 3$, AND $s_{\max} \le 0.60$.
+     - **Platinum consistency bar (`consistency_platinum_ok`):** $\sum R_k > 0$, $n_{\text{pos}} \ge 4$, AND $s_{\max} \le 0.50$.
 3. **S3 (Mint-Time Admission Gate — unchanged):** `DSR >= 0.95` (using the frozen `stratum_epoch` A.3 `n_eff`) AND `BH-FDR q <= 0.10` within the horizon's own `(family, scope_id)` stratum. Failure caps the minted card at `bronze` (never re-applied after mint).
 4. **S5 (Reframed as Cross-Horizon Provenance):**
    - For the four canonical `horizon_*` scopes, **S5 no longer blocks or downgrades a shorter-horizon card's tier** solely because deeper history wasn't tested or didn't hold. Each horizon stands on its own full gauntlet (`S0–S2 + S4 + PBO + consistency + S3`).
@@ -129,12 +129,12 @@ Pipeline execution order remains `S0 → S1 → S2 → S4 → S3`.
 
 ### 3.3 Card Tier Rules (`tier_from_stats` — Raw, N-Independent)
 
-After passing the S3 mint-time admission gate (`DSR >= 0.95` and `BH-FDR q <= 0.10`; fail ⇒ cap at `bronze`), tier is computed solely from raw, N-independent, ledger-recorded stats on the card's own horizon $Y$:
+After passing the S3 mint-time admission gate (`DSR >= 0.95` and `BH-FDR q <= 0.10`; fail ⇒ cap at `bronze`), tier is computed solely from raw, N-independent, ledger-recorded stats on the card's own horizon $Y$ using `t_net_robust`:
 
 - **Bronze:** S0–S2 pass (minimum card tier; any S0–S2 passer mints).
-- **Silver:** S4 walk-forward bar (`net SR > 0`, `|t_net| >= t_hurdle(3.0, Y)`, `MinTRL <= T`) AND `p_perm <= 0.05` AND `pbo <= 0.5` AND `consistency_silver_ok` ($n_{\text{pos}} \ge 3$, $s_{\max} \le 0.60$).
+- **Silver:** S4 walk-forward bar (`net SR > 0`, `|t_net_robust| >= t_hurdle(3.0, Y)`, `MinTRL <= min(T_eff, T)`) AND `p_perm <= 0.05` AND `pbo <= 0.5` AND `consistency_silver_ok` ($\sum R_k > 0$, $n_{\text{pos}} \ge 3$, $s_{\max} \le 0.60$).
 - **Gold:** Silver bar AND `p_perm <= 0.01`.
-- **Platinum:** Gold bar AND `|t_net| >= t_hurdle(4.0, Y)` AND `consistency_platinum_ok` ($n_{\text{pos}} \ge 4$, $s_{\max} \le 0.50$).
+- **Platinum:** Gold bar AND `|t_net_robust| >= t_hurdle(4.0, Y)` AND `consistency_platinum_ok` ($\sum R_k > 0$, $n_{\text{pos}} \ge 4$, $s_{\max} \le 0.50$).
 
 Missing (`None`) components always fail closed and drop to a lower tier.
 
@@ -158,17 +158,19 @@ Missing (`None`) components always fail closed and drop to a lower tier.
 
 To link cards that represent the same underlying connection across different horizons **without ever storing or exposing tickers** (v3 §12):
 
-- Compute `connection_key = "conn-" + HMAC_SHA256(card_secret, canonical_json(connection_identity))`, where `connection_identity` contains `(family, canonical_entity_spec, core_strategy_params)` **excluding** `scope_id` and `holdout_bars`.
-- Persist `connection_key` on the `card` table.
-- Uses of `connection_key`:
+- Compute `connection_key = "conn-v1-" + HMAC_SHA256(card_secret, b"conn:v1:" + canonical_json(connection_identity))`, where `connection_identity` contains `(family, normalized_entity_stems, core_strategy_params)` **excluding** `scope`, `scope_id`, `holdout_bars`, and `s2_B`. Entity stems strip trailing exchange suffixes (preserving class shares such as `BRK.B`) while strategy hyperparameters (`formation`, `open_z`, `close_z`, `lag_bars`, `hold_bars`, `step`) remain inside `connection_identity` so distinct statistical connections between the same two stocks stay distinct.
+- Persist `connection_key` strictly DB-internal on the `card` table (never emitted on shareable card faces or HTTP API responses; authenticated owner endpoints `/api/vault` and `/api/cards` emit an owner-scoped `connection_group_key = "cgrp-v1-" + HMAC_SHA256(card_secret, b"cgrp:v1:" + owner_handle + b"\x00" + connection_key)`).
+- Uses of `connection_key` / `connection_group_key`:
   1. Enforcing the **no-duplicate-connection rule** inside Ranked and Custom Decks (§5.1).
-  2. Grouping a user's multi-horizon cards for the same connection in Vault / UI views.
-  3. Surfacing honest prompts when deeper/shorter horizons are available for an owned connection.
+  2. Grouping an owner's multi-horizon cards for the same connection in Vault / UI views (`connection_group_key`) without exposing cross-user correlation or shareable face leaks.
 
-### 4.3 Live Decay, Upgrades & Health (Universal Live Clock)
+### 4.3 Live Decay, Upgrades & Health (Horizon-Matched Symmetric Live Bar — Decision `3b`)
 
-- Post-mint **Health** (`health_ratio`) and **bidirectional live-window decay/upgrades** ([decay.py](file:///root/sift/sift/cards/decay.py)) remain on the universal trailing-12m (`252`-bar) out-of-sample clock for all horizons.
-- Live-window upgrade bars keep the existing universal annualized-Sharpe thresholds (`|sr_ann| >= 0.75` for Silver/Gold, `|sr_ann| >= 1.00` for Platinum, `p_perm <= 0.05 / 0.01`, card age > 12m, 2 consecutive annual windows, 90d rate limit) — moving the mint anchor to `25Y` does **not** weaken live-window upgrade hurdles.
+- Post-mint **Health** (`health_ratio`) and **bidirectional live-window decay/upgrades** ([decay.py](file:///root/sift/sift/cards/decay.py)) run on the trailing 12-month (`252`-bar) out-of-sample live window (`WINDOW_BARS = 252`, `card age > 252`, two consecutive annual windows, 90d rate limit).
+- **Horizon-matched symmetric live bar (`window_t_hurdle`):** each card's live window is evaluated against its **own** horizon's mint Sharpe threshold:
+  $$\tau_{\text{live}}(B, T_{\text{win}}, \text{scope}) = t_{\text{hurdle}}(B, Y_{\text{scope}}) \sqrt{\frac{T_{\text{win}}}{T_{\text{scope}}}}$$
+  yielding exact 252-bar live `|t|` hurdles (`Silver/Gold` / `Platinum`): **0.60 / 0.80** (`25Y`), **0.81 / 1.08** (`15Y`), **1.04 / 1.39** (`10Y`), **1.67 / 2.23** (`5Y`). Legacy non-horizon cards keep `0.75 / 1.00`.
+- **Gold floor & family dispatch:** `meets_tier_bar(..., "gold")` requires Silver's horizon-matched Sharpe floor (`|t_win| >= window_t_hurdle(3.0, T_win, scope_id)`) in addition to `p_perm <= 0.01`; `_window_stats` dispatches by `card.family` (block sign-flip `|t_HAC|` for `lead_lag`, `mean_reversion_stat` for `pairs`); `default_re_evaluator` enforces S3 mint-time admission (`s3.status == "pass"` and `DSR >= 0.95`, else `"bronze"`) so `run_pass()` never crashes on S3-capped Bronze cards.
 
 ---
 

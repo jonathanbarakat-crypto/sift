@@ -9,6 +9,8 @@ never weakened (S5 wired in sift/gauntlet/runner.py::run_s5, task 3/8).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 
 BARS_PER_YEAR = 252
@@ -33,6 +35,10 @@ SCOPE_T = {
     # from production stratum_stats / stratum_epoch / BH-FDR pools.
     "synthetic_1y": BARS_PER_YEAR,
     "synthetic_5y": 1260,
+    "synthetic_horizon_5y": 5 * BARS_PER_YEAR,
+    "synthetic_horizon_10y": 10 * BARS_PER_YEAR,
+    "synthetic_horizon_15y": 15 * BARS_PER_YEAR,
+    "synthetic_horizon_25y": 25 * BARS_PER_YEAR,
     "synthetic_registry_depth": 4032,
 }
 
@@ -51,6 +57,13 @@ HORIZON_YEARS = {
     "horizon_15y_top1k": 15,
     "horizon_25y_top1k": 25,
 }
+SYNTHETIC_HORIZON_YEARS = {
+    "synthetic_horizon_5y": 5,
+    "synthetic_horizon_10y": 10,
+    "synthetic_horizon_15y": 15,
+    "synthetic_horizon_25y": 25,
+}
+_ALL_HORIZON_YEARS = {**HORIZON_YEARS, **SYNTHETIC_HORIZON_YEARS}
 HORIZON_SCOPE_FOR_YEARS = {y: sid for sid, y in HORIZON_YEARS.items()}
 
 # Horizon-matched CSCV block counts S (even, <= T/formation):
@@ -236,14 +249,15 @@ S5_VARIANT_GRID_LEAD_LAG = (
 
 
 def is_horizon_scope(scope_id: str) -> bool:
-    """True when `scope_id` is one of the v4.4 canonical multi-horizon scopes."""
-    return scope_id in HORIZON_YEARS
+    """True when `scope_id` is a v4.4 multi-horizon scope (production or
+    isolated synthetic_horizon_*)."""
+    return scope_id in _ALL_HORIZON_YEARS
 
 
 def horizon_years(scope_id: str) -> int | None:
-    """Return the integer horizon in years (5, 10, 15, 25) for a canonical
-    v4.4 horizon scope, or None for non-horizon scopes."""
-    return HORIZON_YEARS.get(scope_id)
+    """Return the integer horizon in years (5, 10, 15, 25) for a v4.4
+    horizon scope, or None for non-horizon scopes."""
+    return _ALL_HORIZON_YEARS.get(scope_id)
 
 
 def horizon_scope_for_years(years: int) -> str:
@@ -298,6 +312,56 @@ def tau_cal(scope_id: str) -> float:
     ):
         return S4_T_NET_5Y
     return S4_T_NET_FULL
+
+
+def _horizon_adjusted_grid(
+    base_grid: tuple[dict, ...],
+    scope_id: str | None,
+) -> tuple[dict, ...]:
+    """Keep walk-forward rebalance `step <= CSCV block size b` on 5Y scopes by
+    replacing `step=252` with `step=90` (safe even with 252-bar warmup trim)."""
+    y = horizon_years(scope_id) if scope_id is not None else None
+    out = []
+    for v in base_grid:
+        d = dict(v)
+        if y == 5 and int(d["step"]) == 252:
+            d["step"] = 90
+        out.append(d)
+    return tuple(out)
+
+
+def s4_variant_grid(scope_id: str | None = None) -> tuple[dict, ...]:
+    """Horizon-aware CSCV variant grid for S4 (`pairs`)."""
+    return _horizon_adjusted_grid(S5_VARIANT_GRID, scope_id)
+
+
+def s4_variant_grid_digest(scope_id: str | None = None) -> str:
+    canon = json.dumps(
+        [dict(v) for v in s4_variant_grid(scope_id)],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def s4_variant_grid_lead_lag(
+    lag_bars: int = LEAD_LAG_DEFAULT_LAG,
+    scope_id: str | None = None,
+) -> tuple[dict, ...]:
+    """Horizon-aware CSCV variant grid for S4 (`lead_lag`)."""
+    return _horizon_adjusted_grid(s5_variant_grid_lead_lag(lag_bars), scope_id)
+
+
+def s4_variant_grid_lead_lag_digest(
+    lag_bars: int = LEAD_LAG_DEFAULT_LAG,
+    scope_id: str | None = None,
+) -> str:
+    canon = json.dumps(
+        [dict(v) for v in s4_variant_grid_lead_lag(lag_bars, scope_id)],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
 def s5_scope_for(scope_id: str) -> str:

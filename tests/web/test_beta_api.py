@@ -259,10 +259,11 @@ def test_mining_survivor_sse_vault_connections_and_isolation(client: TestClient)
     assert "verdict" in ev_names
     assert "done" in ev_names
 
-    # Verify automatic S5 executed and minted a validated-green card
+    # Verify S0-S4+S3 horizon gauntlet executed and minted a validated-green card
     stage_events = [e[1] for e in events if e[0] == "stage"]
     stages_seen = {s["stage"]: s["status"] for s in stage_events}
-    assert stages_seen["s5"] == "pass"
+    for st in ("s0", "s1", "s2", "s4", "s3"):
+        assert stages_seen[st] == "pass"
 
     snap = _wait_run(client, run_meta["run_id"], h_alice)
     assert snap["verdict"] == "survivor"

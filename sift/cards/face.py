@@ -162,7 +162,6 @@ class CardFaceRenderer:
         # so no server-side symbol can reach the face by construction.
         face = {
             "card_id": card.card_id,
-            "connection_key": card.connection_key,
             "kind": card.kind,
             "ghost_no": card.ghost_no if (card.ghost_no or 0) > 0 else None,
             "family": card.family,                       # e.g. "pairs" — not a ticker
@@ -171,11 +170,6 @@ class CardFaceRenderer:
             "horizon_badge": card_copy.horizon_badge(card.horizon_years),
             "history_status": card.history_status,
             "history_status_label": card_copy.history_status_label(card.history_status),
-            "available_horizons": (
-                list(card.available_horizons)
-                if card.available_horizons is not None
-                else None
-            ),
             "tier": card.tier,
             "survivor_class": card.survivor_class,
             "sector_aggregate": self._sector_aggregate(card),

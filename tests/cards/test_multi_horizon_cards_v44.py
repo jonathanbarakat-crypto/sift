@@ -153,7 +153,7 @@ def test_one_connection_mints_four_distinct_horizon_cards_with_shared_opaque_key
         assert card.horizon_years == cfg.horizon_years(scope_id)
         assert card.history_status == exp_status
         assert card.available_horizons == (5, 10, 15, 25)
-        assert card.connection_key is not None and card.connection_key.startswith("conn-")
+        assert card.connection_key is not None and card.connection_key.startswith("conn-v1-")
         # default_re_evaluator must reproduce the exact same tier from ledger detail_json
         assert default_re_evaluator(card, ledger) == exp_tier
         minted[scope_id] = card
@@ -166,7 +166,8 @@ def test_one_connection_mints_four_distinct_horizon_cards_with_shared_opaque_key
         _guard_face_artifact(face)
         assert face["horizon_badge"] == f"{cfg.horizon_years(scope_id)}Y"
         assert face["history_status"] == exp_status
-        assert face["connection_key"] == card.connection_key
+        assert "connection_key" not in face
+        assert "available_horizons" not in face
         face_text = str({k: v for k, v in face.items() if k != "image"})
         assert "AAPL" not in face_text and "MSFT" not in face_text
 

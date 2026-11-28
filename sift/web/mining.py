@@ -123,7 +123,11 @@ CREATE INDEX IF NOT EXISTS idx_beta_run_user ON beta_run(user_id, created_at DES
 
 
 def _synthetic_scope_for(scope_id: str) -> str:
-    """Isolate synthetic onboarding runs onto dedicated non-production scopes."""
+    """Isolate synthetic onboarding runs onto dedicated non-production scopes
+    preserving multi-horizon fidelity."""
+    y = cfg.horizon_years(scope_id)
+    if y in (5, 10, 15, 25):
+        return f"synthetic_horizon_{int(y)}y"
     if scope_id in ("free_1y_top1k", "synthetic_1y"):
         return "synthetic_1y"
     return "synthetic_5y"
@@ -193,7 +197,9 @@ class _PairInput:
     hold_bars: int = 1
     formation: int = 60
     open_z: float = 2.0
+    close_z: float = 0.5
     step: int = 120
+    warmup_bars: int = 0
 
 
 def _spread_returns(prices: np.ndarray) -> np.ndarray:
@@ -566,10 +572,14 @@ def _synth_cointegrated(
     scope_id: str, formation: int, open_z: float, close_z: float
 ) -> _PairInput:
     """Planted persistent AR(1) pair (synthetic example preset — survives all 4 horizons)."""
-    t_disc = max(REGISTRY_DEPTH_BARS, cfg.scope_T(scope_id))
-    t_total = t_disc + HOLDOUT_BARS
+    max_form = max(
+        int(formation),
+        max(int(v["formation"]) for v in cfg.s4_variant_grid(scope_id)),
+    )
     t_scope = cfg.scope_T(scope_id)
-    rng = np.random.Generator(np.random.PCG64(7))
+    t_disc = max(REGISTRY_DEPTH_BARS + 252, t_scope + max_form)
+    t_total = t_disc + HOLDOUT_BARS
+    rng = np.random.Generator(np.random.PCG64(6))
     lx = np.cumsum(rng.normal(0.0, 0.01, t_total))
     e = rng.normal(0.0, 1.0, t_total)
     phi, sig_in = 0.7, 12.0  # matches tests/fixtures/planted.py::f_pair
@@ -582,12 +592,14 @@ def _synth_cointegrated(
     # Lock trailing 252 bars as frozen holdout (never enters discovery/validation)
     prices_full = prices_all[:t_disc]
     holdout_prices = prices_all[t_disc:]
-    prices_scope = prices_full[-t_scope:]
-    x, y = prices_scope[:, 0], prices_scope[:, 1]
+    wb = min(t_disc - t_scope, max_form)
+    eval_prices = prices_full[-t_scope:]
+    s4_prices = prices_full[-(t_scope + wb):]
+    x, y = eval_prices[:, 0], eval_prices[:, 1]
     xc, yc = x - x.mean(), y - y.mean()
     beta_true = float(np.dot(xc, yc) / np.dot(xc, xc))
     excess = stats.pairs_strategy_returns(
-        prices_scope, open_z=open_z, close_z=close_z
+        eval_prices, open_z=open_z, close_z=close_z
     )["gross"][formation:]
     hb = first_run._holdout_baseline(
         holdout_prices,
@@ -614,8 +626,8 @@ def _synth_cointegrated(
         half_life_true=-math.log(2.0) / math.log(phi),
         fixture_spread=s[t_disc - t_scope: t_disc],
         excess_returns=excess,
-        perm_series=_spread_returns(prices_scope),
-        prices=prices_scope,
+        perm_series=_spread_returns(eval_prices),
+        prices=s4_prices,
         full_prices=prices_full,
         full_spread_returns=_spread_returns(prices_full),
         delist_idx=np.array([t_disc, t_disc], dtype=int),
@@ -626,6 +638,10 @@ def _synth_cointegrated(
         current_abs_z=_latest_abs_z(
             s[t_disc - t_scope: t_disc], window=formation
         ),
+        formation=int(formation),
+        open_z=float(open_z),
+        close_z=float(close_z),
+        warmup_bars=int(wb),
     )
 
 
@@ -667,38 +683,52 @@ def _synth_noise(
         prices=prices_scope,
         full_prices=None,
         full_spread_returns=None,
+        horizon_provenance=_horizon_provenance(scope_id, (5, 10, 15, 25)),
         panel_corr=np.eye(3, dtype=float),
         m_screened=3,
         current_abs_z=_latest_abs_z(spread, window=formation),
+        formation=int(formation),
+        open_z=float(open_z),
+        close_z=float(close_z),
+        warmup_bars=0,
     )
 
 
 def _synth_regime(
     scope_id: str, formation: int, open_z: float, close_z: float
 ) -> _PairInput:
-    """Planted regime-break pair (passes 5y window, automatic S5 catches decay -> amber)."""
-    t_full = REGISTRY_DEPTH_BARS
-    t_edge = 7 * 252
-    t_scope = min(cfg.scope_T(scope_id), t_edge)
-    rng = np.random.Generator(np.random.PCG64(7))
-    lx = np.cumsum(rng.normal(0.0, 0.01, t_full))
-    e = rng.normal(0.0, 1.0, t_full)
-    phi, sig_in, sig_out = 0.70, 6.0, 16.0
-    s = np.zeros(t_full)
-    for t in range(1, t_full):
-        if t < t_edge:
-            s[t] = phi * s[t - 1] + e[t] * sig_in
-        else:
-            s[t] = s[t - 1] + e[t] * sig_out
+    """Planted regime-break pair (v4.4 trailing-5Y stationary coupling;
+    earlier 20Y behaves as a diverging random walk so 5Y passes while
+    10Y/15Y/25Y exhibit honest regime-break degradation)."""
+    max_form = max(
+        int(formation),
+        max(int(v["formation"]) for v in cfg.s4_variant_grid(scope_id)),
+    )
+    t_scope = cfg.scope_T(scope_id)
+    t_disc = max(REGISTRY_DEPTH_BARS + 252, t_scope + max_form)
+    regime_bars = 5 * cfg.BARS_PER_YEAR + max_form
+    coint_start = t_disc - regime_bars
+    t_total = t_disc + HOLDOUT_BARS
+    rng = np.random.Generator(np.random.PCG64(6))
+    lx = np.cumsum(rng.normal(0.0, 0.01, t_total))[:t_disc]
+    e = rng.normal(0.0, 1.0, t_total)[:t_disc]
+    phi, sig_in, sig_out = 0.70, 12.0, 22.0
+    s = np.zeros(t_disc)
+    for t in range(1, t_disc):
+        s[t] = phi * s[t - 1] + e[t] * sig_in
+    for t in range(coint_start - 1, -1, -1):
+        s[t] = s[t + 1] + e[t] * sig_out
     px = 100.0 * np.exp(lx)
     py = px * np.exp(s / 100.0)
     prices_full = np.column_stack([px, py])
-    prices_scope = prices_full[t_edge - t_scope: t_edge]
-    x, y = prices_scope[:, 0], prices_scope[:, 1]
+    wb = min(t_disc - t_scope, max_form)
+    eval_prices = prices_full[-t_scope:]
+    s4_prices = prices_full[-(t_scope + wb):]
+    x, y = eval_prices[:, 0], eval_prices[:, 1]
     xc, yc = x - x.mean(), y - y.mean()
     beta_true = float(np.dot(xc, yc) / np.dot(xc, xc))
     excess = stats.pairs_strategy_returns(
-        prices_scope, open_z=open_z, close_z=close_z
+        eval_prices, open_z=open_z, close_z=close_z
     )["gross"][formation:]
     return _PairInput(
         params={
@@ -714,16 +744,21 @@ def _synth_regime(
         fixture_y=y,
         beta_true=beta_true,
         half_life_true=-math.log(2.0) / math.log(phi),
-        fixture_spread=s[t_edge - t_scope: t_edge],
+        fixture_spread=s[t_disc - t_scope: t_disc],
         excess_returns=excess,
-        perm_series=_spread_returns(prices_scope),
-        prices=prices_scope,
+        perm_series=_spread_returns(eval_prices),
+        prices=s4_prices,
         full_prices=prices_full,
         full_spread_returns=_spread_returns(prices_full),
-        delist_idx=np.array([t_full, t_full], dtype=int),
+        delist_idx=np.array([t_disc, t_disc], dtype=int),
+        horizon_provenance=_horizon_provenance(scope_id, (5, 10, 15, 25)),
         panel_corr=np.eye(3, dtype=float),
         m_screened=3,
-        current_abs_z=_latest_abs_z(s[t_edge - t_scope: t_edge], window=formation),
+        current_abs_z=_latest_abs_z(s[t_disc - t_scope: t_disc], window=formation),
+        formation=int(formation),
+        open_z=float(open_z),
+        close_z=float(close_z),
+        warmup_bars=int(wb),
     )
 
 
@@ -768,11 +803,15 @@ def _lead_lag_holdout_baseline(
 def _synth_lead_lag(
     scope_id: str, lag_bars: int, formation: int, open_z: float
 ) -> _PairInput:
-    """Planted directed lead-lag preset (synthetic example — survives S0-S5)."""
+    """Planted directed lead-lag preset (synthetic example — survives all 4 horizons)."""
     W = int(lag_bars)
-    t_disc = REGISTRY_DEPTH_BARS
-    t_total = t_disc + HOLDOUT_BARS
+    max_form = max(
+        int(formation),
+        max(int(v["formation"]) for v in cfg.s4_variant_grid_lead_lag(W, scope_id)),
+    )
     t_scope = cfg.scope_T(scope_id)
+    t_disc = max(REGISTRY_DEPTH_BARS + 252, t_scope + max_form)
+    t_total = t_disc + HOLDOUT_BARS
     fx = ll.f_leadlag(T=t_total, lag_true=W, seed=101)
     prices_all = fx["prices"]
     rm_all = fx["market_returns"]
@@ -780,8 +819,11 @@ def _synth_lead_lag(
     rm_full = rm_all[:t_disc]
     holdout_prices = prices_all[t_disc:]
     holdout_rm = rm_all[t_disc:]
-    prices_scope = prices_full[-t_scope:]
-    rm_scope = rm_full[-t_scope:]
+    wb = min(t_disc - t_scope, max_form)
+    eval_prices = prices_full[-t_scope:]
+    eval_rm = rm_full[-t_scope:]
+    s4_prices = prices_full[-(t_scope + wb):]
+    s4_rm = rm_full[-(t_scope + wb):]
     hb = _lead_lag_holdout_baseline(
         holdout_prices,
         holdout_rm,
@@ -792,7 +834,7 @@ def _synth_lead_lag(
         holdout_start_bar=t_disc,
     )
     abs_z = ll.latest_lead_lag_abs_z(
-        prices_scope, market_returns=rm_scope, lag_bars=W, formation=formation
+        eval_prices, market_returns=eval_rm, lag_bars=W, formation=formation
     )
     empty = np.zeros(0, dtype=float)
     return _PairInput(
@@ -815,22 +857,25 @@ def _synth_lead_lag(
         fixture_spread=None,
         excess_returns=empty,
         perm_series=empty,
-        prices=prices_scope,
+        prices=s4_prices,
         full_prices=prices_full,
         full_spread_returns=None,
         delist_idx=np.array([t_disc, t_disc], dtype=int),
         holdout_baseline=hb,
+        horizon_provenance=_horizon_provenance(scope_id, (5, 10, 15, 25)),
         panel_corr=np.eye(3, dtype=float),
         m_screened=6,
         current_abs_z=round(abs_z, 4) if abs_z is not None else None,
         family="lead_lag",
-        market_returns=rm_scope,
+        market_returns=s4_rm,
         full_market_returns=rm_full,
         lag_bars=W,
         hold_bars=W,
         formation=int(formation),
         open_z=float(open_z),
+        close_z=0.0,
         step=cfg.LEAD_LAG_STEP,
+        warmup_bars=int(wb),
     )
 
 
@@ -875,6 +920,7 @@ class PairCatalog:
         self._wh_m_screened: int = 1
         self._wh_m_screened_directed: int = 1
         self._wh_holdout_start: int | None = None
+        self._wh_trailing_cache: dict[tuple[int, bool], np.ndarray] = {}
         self._wh_vintage: str = "no-vintage"
         self._wh_universe_mode: str = "none"
         self._wh_universe_asof: str | None = None
@@ -902,24 +948,64 @@ class PairCatalog:
             "pit_listed_count": self._wh_pit_listed_count,
         }
 
-    def subspaces_public(self) -> list[dict[str, Any]]:
+    def _disc_end_for_scope(self, scope_id: str | None) -> int:
+        assert self._wh_prices is not None
+        total = int(self._wh_prices.shape[0])
+        if self._wh_holdout_start is None:
+            return total
+        if scope_id is None or self._wh_holdout_start >= cfg.scope_T(scope_id):
+            return int(self._wh_holdout_start)
+        return total
+
+    def _trailing_bars_for_scope(self, scope_id: str | None) -> np.ndarray:
+        assert self._wh_prices is not None
+        assert self._wh_delist_idx is not None
+        disc_end = self._disc_end_for_scope(scope_id)
+        req_active = bool(scope_id is not None and cfg.is_horizon_scope(scope_id))
+        ck = (disc_end, req_active)
+        cached = self._wh_trailing_cache.get(ck)
+        if cached is not None:
+            return cached
+        n_sym = len(self._wh_symbols)
+        counts = np.zeros(n_sym, dtype=np.int64)
+        p_disc = self._wh_prices[:disc_end]
+        for idx in range(n_sym):
+            d_cap = np.array([min(int(self._wh_delist_idx[idx]), disc_end)], dtype=int)
+            col_mask = s5stats.delist_mask(p_disc[:, idx: idx + 1], d_cap)
+            ws, we = s5stats.common_valid_window(col_mask, require_active_end=req_active)
+            counts[idx] = max(we - ws, 0)
+        self._wh_trailing_cache[ck] = counts
+        return counts
+
+    def _eligible_indices_for_scope(self, scope_id: str | None = None) -> list[int]:
+        if not self.has_warehouse or self._wh_prices is None:
+            return []
+        if scope_id is not None and cfg.is_horizon_scope(scope_id):
+            req = cfg.scope_T(scope_id)
+            counts = self._trailing_bars_for_scope(scope_id)
+            return [idx for idx in range(len(self._wh_symbols)) if int(counts[idx]) >= req]
+        return list(range(len(self._wh_symbols)))
+
+    def subspaces_public(self, scope_id: str | None = None) -> list[dict[str, Any]]:
         """Non-identifying subspace options for Slot A / Slot B random draws.
 
-        Exposes `Random (All eligible PIT)` plus any canonical sector bucket
-        that has >= 1 eligible PIT symbol (zero tickers, zero pre-screening).
+        When `scope_id` is a v4.4 horizon scope, filters eligible symbols strictly
+        by trailing active contiguous depth >= `scope_T(scope_id)`.
         """
         if not self.has_warehouse:
             return []
+        elig_idx = self._eligible_indices_for_scope(scope_id)
         out: list[dict[str, Any]] = [
             {
                 "id": "all",
                 "label": "Random (All eligible)",
-                "eligible_count": len(self._wh_symbols),
+                "eligible_count": len(elig_idx),
             }
         ]
         counts: dict[str, int] = {}
-        for sym in self._wh_symbols:
-            sec = self._wh_sectors.get(sym.upper(), sector_meta.UNCLASSIFIED_SECTOR)
+        for idx in elig_idx:
+            sym = self._wh_symbols[idx]
+            sec = sector_meta.lookup_sector(self._wh_sectors, sym, exchange="US")
             if sec in sector_meta.SECTOR_BUCKETS:
                 counts[sec] = counts.get(sec, 0) + 1
         for bucket in sector_meta.SECTOR_BUCKETS:
@@ -933,6 +1019,9 @@ class PairCatalog:
                     }
                 )
         return out
+
+    def subspaces_by_horizon(self) -> dict[str, list[dict[str, Any]]]:
+        return {sid: self.subspaces_public(scope_id=sid) for sid in ALLOWED_SCOPES}
 
     def _load(self) -> None:
         env = os.environ.get("SIFT_ENV", "dev").strip().lower()
@@ -963,13 +1052,14 @@ class PairCatalog:
         prices, kept, delist_idx = _load_delist_preserving_panel(
             str(root), resolved.symbols, exchange="US", asof=resolved.asof
         )
-        if prices.shape[1] < 2 or prices.shape[0] < cfg.scope_T("free_1y_top1k"):
+        if prices.shape[1] < 2 or prices.shape[0] < cfg.BARS_PER_YEAR:
             return False
         self._wh_prices = prices
         self._wh_delist_idx = delist_idx
         self._wh_symbols = kept
         self._wh_symbol_idx = {s.upper(): idx for idx, s in enumerate(kept)}
         self._wh_sectors = dict(resolved.sectors)
+        self._wh_trailing_cache.clear()
         self._wh_vintage = wh.read_vintage(str(root)) or wh.warehouse_vintage_hash(str(root))
         self._wh_universe_mode = resolved.mode
         self._wh_universe_asof = resolved.asof
@@ -998,7 +1088,7 @@ class PairCatalog:
         # Per docs/mining-modes-policy.md §2, NO silent top-|corr| shortlist is
         # generated for user-facing mining; panel_corr is used ONLY for A.3
         # effective independent trials estimation.
-        if prices.shape[0] >= cfg.scope_T("free_1y_top1k") + HOLDOUT_BARS:
+        if prices.shape[0] >= cfg.BARS_PER_YEAR + HOLDOUT_BARS:
             self._wh_holdout_start = prices.shape[0] - HOLDOUT_BARS
             screen_prices = prices[: self._wh_holdout_start]
             screen_mkt = mkt[1 : self._wh_holdout_start]
@@ -1075,11 +1165,12 @@ class PairCatalog:
                     "lead-lag S0-S4 plus automatic S5 validation."
                 ),
                 family="lead_lag",
-                default_scope="free_5y_top1k",
+                default_scope=DEFAULT_SCOPE,
                 sector_bucket="directed_lead_lag_aggregate",
                 is_example=False,
                 synthetic_example=True,
                 data_source="synthetic_example",
+                available_horizons=(5, 10, 15, 25),
             ),
         )
         for m in presets:
@@ -1120,16 +1211,28 @@ class PairCatalog:
             400,
         )
 
-    def _pool_for_subspace(self, subspace: str) -> list[int]:
+    def _call_pool_for_subspace(
+        self, subspace: str, scope_id: str | None = None
+    ) -> list[int]:
+        try:
+            return self._pool_for_subspace(subspace, scope_id=scope_id)
+        except TypeError:
+            return self._pool_for_subspace(subspace)
+
+    def _pool_for_subspace(
+        self, subspace: str, *, scope_id: str | None = None
+    ) -> list[int]:
         sub = str(subspace or "all").strip().lower()
+        elig = self._eligible_indices_for_scope(scope_id)
         if sub == "all":
-            return list(range(len(self._wh_symbols)))
+            return elig
         if sub not in sector_meta.SECTOR_BUCKETS:
             raise MiningError("Unsupported random subspace.", 400)
         return [
             idx
-            for idx, sym in enumerate(self._wh_symbols)
-            if sector_meta.lookup_sector(self._wh_sectors, sym, exchange="US") == sub
+            for idx in elig
+            if sector_meta.lookup_sector(self._wh_sectors, self._wh_symbols[idx], exchange="US")
+            == sub
         ]
 
     def _parse_slot(self, slot: Any) -> tuple[str, str]:
@@ -1227,7 +1330,11 @@ class PairCatalog:
             anchor_sym = va if ka == "symbol" else vb
             subspace = vb if ka == "symbol" else va
             a_idx = self._wh_symbol_idx[anchor_sym]
-            pool = [idx for idx in self._pool_for_subspace(subspace) if idx != a_idx]
+            pool = [
+                idx
+                for idx in self._call_pool_for_subspace(subspace, scope_id)
+                if idx != a_idx
+            ]
             if not pool:
                 raise MiningError(
                     "Selected subspace has no eligible partner distinct from the anchor.",
@@ -1259,8 +1366,8 @@ class PairCatalog:
                 anchor_sector=anchor_sec,
             )
         else:
-            pool_a = self._pool_for_subspace(va)
-            pool_b = self._pool_for_subspace(vb)
+            pool_a = self._call_pool_for_subspace(va, scope_id)
+            pool_b = self._call_pool_for_subspace(vb, scope_id)
             if va == vb:
                 if len(pool_a) < 2:
                     raise MiningError(
@@ -1483,6 +1590,76 @@ class PairCatalog:
         )
         return round(val, 4) if val is not None else None
 
+    def _slice_discovery_window(
+        self,
+        full_pair: np.ndarray,
+        pair_delist: np.ndarray,
+        full_rm: np.ndarray | None,
+        *,
+        scope_id: str,
+        required_bars: int,
+        max_form: int,
+    ) -> dict[str, Any]:
+        """Shared horizon slicing: freeze holdout (when available beyond
+        `required_bars`), take trailing contiguous valid pre-delist overlap,
+        pre-fetch up to `max_form` warmup bars for S4/PBO without letting
+        warmup bars enter S0/S1/S2, and compute horizon provenance."""
+        is_h = cfg.is_horizon_scope(scope_id)
+        if self._wh_holdout_start is not None and self._wh_holdout_start >= required_bars:
+            disc_full = full_pair[: self._wh_holdout_start]
+            disc_rm = full_rm[: self._wh_holdout_start] if full_rm is not None else None
+            holdout_slice = full_pair[self._wh_holdout_start:]
+            holdout_rm = full_rm[self._wh_holdout_start:] if full_rm is not None else None
+            holdout_used = HOLDOUT_BARS
+        else:
+            disc_full = full_pair
+            disc_rm = full_rm
+            holdout_slice = None
+            holdout_rm = None
+            holdout_used = 0
+
+        disc_delist = np.minimum(pair_delist, disc_full.shape[0])
+        disc_mask = s5stats.delist_mask(disc_full, disc_delist)
+        w_start, w_end = s5stats.common_valid_window(
+            disc_mask, require_active_end=is_h
+        )
+        valid_disc = disc_full[w_start:w_end]
+        if valid_disc.shape[0] < required_bars:
+            raise MiningError(
+                "Insufficient warehouse history for the requested scope.", 400
+            )
+        wb = min(int(valid_disc.shape[0] - required_bars), max(int(max_form), 0))
+        eval_pair = valid_disc[-required_bars:]
+        s4_pair = valid_disc[-(required_bars + wb):]
+        if disc_rm is not None:
+            valid_rm = disc_rm[w_start:w_end]
+            eval_rm = valid_rm[-required_bars:]
+            s4_rm = valid_rm[-(required_bars + wb):]
+        else:
+            eval_rm = None
+            s4_rm = None
+        avail_horizons = [
+            h for h in (5, 10, 15, 25)
+            if valid_disc.shape[0] >= h * cfg.BARS_PER_YEAR
+        ]
+        provenance = _horizon_provenance(scope_id, avail_horizons)
+        has_full_depth = valid_disc.shape[0] >= REGISTRY_DEPTH_BARS
+        return {
+            "disc_full": disc_full,
+            "disc_rm": disc_rm,
+            "disc_delist": disc_delist,
+            "holdout_slice": holdout_slice,
+            "holdout_rm": holdout_rm,
+            "holdout_used": holdout_used,
+            "eval_pair": eval_pair,
+            "s4_pair": s4_pair,
+            "eval_rm": eval_rm,
+            "s4_rm": s4_rm,
+            "warmup_bars": wb,
+            "provenance": provenance,
+            "has_full_depth": has_full_depth,
+        }
+
     def _build_warehouse_pair_input(
         self,
         i: int,
@@ -1500,11 +1677,17 @@ class PairCatalog:
         pair_delist = np.array([self._wh_delist_idx[i], self._wh_delist_idx[j]], dtype=int)
 
         required_bars = cfg.scope_T(scope_id)
-        # Lock 252-bar frozen holdout if enough history exists beyond required_bars.
+        max_form = max(
+            int(formation),
+            max(int(v["formation"]) for v in cfg.s4_variant_grid(scope_id)),
+        )
+        sl = self._slice_discovery_window(
+            full_pair, pair_delist, None,
+            scope_id=scope_id, required_bars=required_bars, max_form=max_form,
+        )
         holdout_baseline: dict[str, Any] | None = None
-        if self._wh_holdout_start is not None and self._wh_holdout_start >= required_bars:
-            disc_full = full_pair[: self._wh_holdout_start]
-            holdout_slice = full_pair[self._wh_holdout_start:]
+        if sl["holdout_slice"] is not None:
+            holdout_slice = sl["holdout_slice"]
             finite_h = holdout_slice[np.all(np.isfinite(holdout_slice), axis=1)]
             if finite_h.shape[0] >= 4:
                 holdout_baseline = first_run._holdout_baseline(
@@ -1515,40 +1698,17 @@ class PairCatalog:
                     holdout_bars=HOLDOUT_BARS,
                     holdout_start_bar=int(self._wh_holdout_start),
                 )
-            holdout_used = HOLDOUT_BARS
-        else:
-            disc_full = full_pair
-            holdout_used = 0
 
-        # Contiguous pre-delist discovery bars from common inception
-        # (v4.4: trims leading pre-listing NaNs for post-2000 listings while
-        # strictly masking post-delist rows — F-DELIST).
-        disc_delist = np.minimum(pair_delist, disc_full.shape[0])
-        disc_mask = s5stats.delist_mask(disc_full, disc_delist)
-        w_start, w_end = s5stats.common_valid_window(disc_mask)
-        valid_disc = disc_full[w_start:w_end]
-        if valid_disc.shape[0] < required_bars:
-            # Fail closed: NEVER silently shrink a scope window under a false label.
-            raise MiningError(
-                "Insufficient warehouse history for the requested scope.", 400
-            )
-        scope_pair = valid_disc[-required_bars:]
-        avail_horizons = [
-            h for h in (5, 10, 15, 25)
-            if valid_disc.shape[0] >= h * cfg.BARS_PER_YEAR
-        ]
-        provenance = _horizon_provenance(scope_id, avail_horizons)
-
-        ps = first_run.pair_series(scope_pair, 0, 1, formation)
-        x, y = scope_pair[:, 0], scope_pair[:, 1]
+        eval_pair = sl["eval_pair"]
+        s4_pair = sl["s4_pair"]
+        wb = int(sl["warmup_bars"])
+        ps = first_run.pair_series(eval_pair, 0, 1, formation)
+        x, y = eval_pair[:, 0], eval_pair[:, 1]
         _, hl = stats.estimate_ar1(ps["spread"])
         excess = stats.pairs_strategy_returns(
-            scope_pair, open_z=open_z, close_z=close_z
+            eval_pair, open_z=open_z, close_z=close_z
         )["gross"][formation:]
 
-        # Full-depth slice for provenance / legacy S5 if ever requested (never
-        # includes frozen holdout bars — soundness #10).
-        has_full_depth = valid_disc.shape[0] >= REGISTRY_DEPTH_BARS
         params: dict[str, Any] = {
             "pair": [si.upper(), sj.upper()],
             "formation": formation,
@@ -1557,9 +1717,11 @@ class PairCatalog:
             "family": "pairs",
             "scope": scope_id,
         }
-        if holdout_used > 0:
-            params["holdout_bars"] = holdout_used
+        if sl["holdout_used"] > 0:
+            params["holdout_bars"] = sl["holdout_used"]
 
+        disc_full = sl["disc_full"]
+        has_full_depth = sl["has_full_depth"]
         return _PairInput(
             params=params,
             vintage=self._wh_vintage,
@@ -1570,20 +1732,22 @@ class PairCatalog:
             fixture_spread=ps["spread"],
             excess_returns=excess,
             perm_series=ps["spread_returns"],
-            prices=scope_pair,
+            prices=s4_pair,
             full_prices=disc_full if has_full_depth else None,
             full_spread_returns=_spread_returns(disc_full) if has_full_depth else None,
-            delist_idx=disc_delist if has_full_depth else None,
+            delist_idx=sl["disc_delist"] if has_full_depth else None,
             holdout_baseline=holdout_baseline,
-            horizon_provenance=provenance,
+            horizon_provenance=sl["provenance"],
             panel_corr=self._wh_panel_corr,
             m_screened=self._wh_m_screened,
             current_abs_z=self.compute_live_abs_z_for_pair(
                 si, sj, formation=formation
             ),
             family="pairs",
-            formation=formation,
-            open_z=open_z,
+            formation=int(formation),
+            open_z=float(open_z),
+            close_z=float(close_z),
+            warmup_bars=wb,
         )
 
     def _build_warehouse_lead_lag_input(
@@ -1608,44 +1772,32 @@ class PairCatalog:
         )
 
         required_bars = cfg.scope_T(scope_id)
+        max_form = max(
+            int(formation),
+            max(int(v["formation"]) for v in cfg.s4_variant_grid_lead_lag(W, scope_id)),
+        )
+        sl = self._slice_discovery_window(
+            full_pair, pair_delist, full_rm,
+            scope_id=scope_id, required_bars=required_bars, max_form=max_form,
+        )
         holdout_baseline: dict[str, Any] | None = None
-        if self._wh_holdout_start is not None and self._wh_holdout_start >= required_bars:
-            disc_full = full_pair[: self._wh_holdout_start]
-            disc_rm = full_rm[: self._wh_holdout_start] if full_rm is not None else None
-            holdout_slice = full_pair[self._wh_holdout_start:]
-            holdout_rm_raw = (
-                full_rm[self._wh_holdout_start:] if full_rm is not None else None
-            )
+        if sl["holdout_slice"] is not None:
+            holdout_slice = sl["holdout_slice"]
             h_valid = int(np.all(np.isfinite(holdout_slice), axis=1).sum())
             if h_valid >= max(W + 10, 20):
                 holdout_baseline = _lead_lag_holdout_baseline(
                     holdout_slice,
-                    holdout_rm_raw,
+                    sl["holdout_rm"],
                     lag_bars=W,
                     formation=formation,
                     open_z=open_z,
                     holdout_bars=HOLDOUT_BARS,
                     holdout_start_bar=int(self._wh_holdout_start),
                 )
-            holdout_used = HOLDOUT_BARS
-        else:
-            disc_full = full_pair
-            disc_rm = full_rm
-            holdout_used = 0
 
-        # Preserve calendar alignment (never squeeze/splice returns across NaN gaps).
-        valid_idx = np.flatnonzero(np.all(np.isfinite(disc_full), axis=1))
-        if valid_idx.size < required_bars:
-            raise MiningError(
-                "Insufficient warehouse history for the requested scope.", 400
-            )
-        lo_cal = int(valid_idx[-required_bars])
-        hi_cal = int(valid_idx[-1]) + 1
-        scope_pair = disc_full[lo_cal:hi_cal]
-        scope_rm = disc_rm[lo_cal:hi_cal] if disc_rm is not None else None
-
-        has_full_depth = disc_full.shape[0] >= REGISTRY_DEPTH_BARS
-        disc_delist = np.minimum(pair_delist, disc_full.shape[0])
+        disc_full = sl["disc_full"]
+        disc_rm = sl["disc_rm"]
+        has_full_depth = sl["has_full_depth"]
         params: dict[str, Any] = {
             "leader": s_lead.upper(),
             "follower": s_foll.upper(),
@@ -1657,8 +1809,8 @@ class PairCatalog:
             "family": "lead_lag",
             "scope": scope_id,
         }
-        if holdout_used > 0:
-            params["holdout_bars"] = holdout_used
+        if sl["holdout_used"] > 0:
+            params["holdout_bars"] = sl["holdout_used"]
 
         abs_z = self.compute_live_abs_z_for_lead_lag(
             s_lead, s_foll, lag_bars=W, formation=formation
@@ -1674,11 +1826,12 @@ class PairCatalog:
             fixture_spread=None,
             excess_returns=empty,
             perm_series=empty,
-            prices=scope_pair,
+            prices=sl["s4_pair"],
             full_prices=disc_full if has_full_depth else None,
             full_spread_returns=None,
-            delist_idx=disc_delist if has_full_depth else None,
+            delist_idx=sl["disc_delist"] if has_full_depth else None,
             holdout_baseline=holdout_baseline,
+            horizon_provenance=sl["provenance"],
             panel_corr=(
                 self._wh_demeaned_panel_corr
                 if self._wh_demeaned_panel_corr is not None
@@ -1687,13 +1840,15 @@ class PairCatalog:
             m_screened=self._wh_m_screened_directed,
             current_abs_z=round(abs_z, 4) if abs_z is not None else None,
             family="lead_lag",
-            market_returns=scope_rm,
+            market_returns=sl["s4_rm"],
             full_market_returns=disc_rm if has_full_depth else None,
             lag_bars=W,
             hold_bars=W,
             formation=int(formation),
             open_z=float(open_z),
+            close_z=0.0,
             step=cfg.LEAD_LAG_STEP,
+            warmup_bars=int(sl["warmup_bars"]),
         )
 
     def build_input(
@@ -2911,6 +3066,7 @@ class MiningManager:
                     step=pair_in.step,
                     scope_id=scope_id,
                     s2_B=self.s2_B,
+                    warmup_bars=pair_in.warmup_bars,
                     full_prices=pair_in.full_prices,
                     full_market_returns=pair_in.full_market_returns,
                     delist_idx=pair_in.delist_idx,
@@ -2932,6 +3088,11 @@ class MiningManager:
                     prices=pair_in.prices,
                     scope_id=scope_id,
                     s2_B=self.s2_B,
+                    formation=pair_in.formation,
+                    open_z=pair_in.open_z,
+                    close_z=pair_in.close_z,
+                    step=pair_in.step,
+                    warmup_bars=pair_in.warmup_bars,
                     full_prices=pair_in.full_prices,
                     full_spread_returns=pair_in.full_spread_returns,
                     delist_idx=pair_in.delist_idx,

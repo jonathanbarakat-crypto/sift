@@ -9,7 +9,6 @@ fail-closed labeling for any existing/legacy research-grade warehouses.
 """
 from __future__ import annotations
 
-import json
 import os
 
 import numpy as np
@@ -98,23 +97,19 @@ def test_universe_production_vintage_keeps_delist_idx_available(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# engine scope-id mapping: --source yf -> research_* scope; eodhd unchanged
+# engine scope-id mapping: only EODHD canonical horizon scopes permitted
 # --------------------------------------------------------------------------
 def test_engine_scope_id_mapping():
-    assert fr.scope_id_for_source("eodhd", "1y") == "free_1y_top1k"
-    assert fr.scope_id_for_source("yf", "5y", top_n=500) == "research_5y_top500"
-    assert fr.scope_id_for_source("yf", "5y", top_n=1000) == "research_5y_top1k"
-    assert fr.scope_id_for_source("yf", "1y") == "research_1y"
-    sid = fr.scope_id_for_source("yf", "5y", top_n=500)
-    assert sid.startswith("research_") and sid not in ("free_1y_top1k", "pro_full", "free_5y_top1k")
-    assert fr.source_is_research("yf") is True
-    assert fr.source_is_research("eodhd") is False
+    assert fr.scope_id_for_source("eodhd", horizon="5y") == "horizon_5y_top1k"
+    assert fr.scope_id_for_source("eodhd", horizon="25y") == "horizon_25y_top1k"
+    with pytest.raises(ValueError, match="unsupported/retired"):
+        fr.scope_id_for_source("yf", "5y", top_n=500)
     with pytest.raises(ValueError):
         fr.scope_id_for_source("unknown", "5y")
 
 
 def test_engine_run_pairs_yf_source_labels_research(tmp_path):
-    # minimal synthetic warehouse, run with source='yf' -> research scope id
+    """Retired --source yf and research_grade vintages both fail closed."""
     root = str(tmp_path / "wh")
     rng_symbols = ["AAA.US", "BBB.US"]
     rng = np.random.default_rng(3)
@@ -146,15 +141,10 @@ def test_engine_run_pairs_yf_source_labels_research(tmp_path):
     prices2, kept2, _ = fr.load_price_matrix(root, ["AAA", "BBB"], "US")
     assert prices2.shape == (120, 2)
 
-    meas = fr.run_pairs(root, uni_path, str(tmp_path / "l.db"), max_pairs=1, formation=30,
-                        s2_B=20, measurements_path=str(tmp_path / "m.json"),
-                        max_universe=2, source="yf", window="5y")
-    assert meas["scope"] == "research_5y_top2"
-    assert meas["research_grade"] is True
-    assert meas["source"] == "yf"
-    m = json.load(open(str(tmp_path / "m.json")))
-    assert m["scope"] == "research_5y_top2" and m["scope"] != "free_1y_top1k"
-    assert "RESEARCH-GRADE" in m["note"] or "research" in m["note"].lower()
+    with pytest.raises(SystemExit, match="retired research-grade"):
+        fr.run_pairs(root, uni_path, str(tmp_path / "l.db"), max_pairs=1, formation=30,
+                     s2_B=20, measurements_path=str(tmp_path / "m.json"),
+                     max_universe=2, source="eodhd", horizon="5y")
 
 
 def test_config_research_scope_tau_and_T():

@@ -328,41 +328,107 @@ class GauntletRunner:
                                        "conservative fallback under "
                                        "arbitrary dependence")})
 
+    @staticmethod
+    def _run_variant_grid_pbo(
+        grid: tuple[dict, ...],
+        digest: str,
+        eval_fn,
+        T_use: int,
+        *,
+        S: int,
+        seed: int,
+        warmup_bars: int = 0,
+    ) -> tuple[float | None, int, str]:
+        if T_use < 2:
+            return None, len(grid), digest
+        max_form = max(int(v["formation"]) for v in grid)
+        trim = max(int(warmup_bars), max_form)
+        cols = []
+        for v in grid:
+            nv = eval_fn(v)
+            cols.append(
+                nv[np.isfinite(nv)] if nv.size == T_use else np.full(T_use, np.nan)
+            )
+        R = np.full((T_use, len(cols)), np.nan)
+        for j, c in enumerate(cols):
+            k = min(T_use, c.size)
+            R[:k, j] = c[:k]
+        R_cscv = R[trim:] if T_use > trim else R[:0]
+        pbo = stats.cscv_pbo(R_cscv, S=int(S), seed=seed)
+        return pbo, len(grid), digest
+
     def _compute_variant_pbo(
         self,
         window: np.ndarray,
         *,
         S: int,
         seed: int,
+        scope_id: str | None = None,
+        warmup_bars: int = 0,
     ) -> tuple[float | None, int, str]:
-        """Compute CSCV PBO over the pre-registered `S5_VARIANT_GRID` on a
-        delist-safe price window (used both in-horizon for v4.4 S4 and in S5).
-        Trims leading max(formation) warmup rows before CSCV so Block 0 has
-        zero artificial warmup zeros. Returns `(pbo, n_configs, grid_digest)`;
-        `pbo` is None if the CSCV design is undefined (callers fail closed)."""
+        """Compute CSCV PBO over the pre-registered pairs grid on a delist-safe
+        price window (in-horizon for v4.4 S4 and full-depth for S5). Trims
+        leading `max(warmup_bars, max_formation)` rows before CSCV so Block 0
+        has zero artificial warmup zeros. Returns `(pbo, n_configs, digest)`."""
         w = np.asarray(window, float)
-        grid = cfg.s5_variant_grid()
+        grid = cfg.s4_variant_grid(scope_id)
+        digest = cfg.s4_variant_grid_digest(scope_id)
         T_use = int(w.shape[0]) if w.ndim >= 1 else 0
         if T_use < 2 or w.ndim != 2 or w.shape[1] < 2:
-            return None, len(grid), cfg.s5_variant_grid_digest()
-        max_form = max(int(v["formation"]) for v in grid)
-        cols = []
-        for v in grid:
-            wv = stats.walk_forward_returns(
+            return None, len(grid), digest
+        return self._run_variant_grid_pbo(
+            grid,
+            digest,
+            lambda v: stats.walk_forward_returns(
                 w,
-                formation=int(v["formation"]), step=int(v["step"]),
-                open_z=float(v["open_z"]), close_z=float(v["close_z"]),
-            )
-            nv = wv["net"]
-            cols.append(nv[np.isfinite(nv)] if nv.size == T_use else
-                        np.full(T_use, np.nan))
-        R = np.full((T_use, len(cols)), np.nan)
-        for j, c in enumerate(cols):
-            k = min(T_use, c.size)
-            R[:k, j] = c[:k]
-        R_cscv = R[max_form:] if T_use > max_form else R[:0]
-        pbo = stats.cscv_pbo(R_cscv, S=int(S), seed=seed)
-        return pbo, len(grid), cfg.s5_variant_grid_digest()
+                formation=int(v["formation"]),
+                step=int(v["step"]),
+                open_z=float(v["open_z"]),
+                close_z=float(v["close_z"]),
+            )["net"],
+            T_use,
+            S=S,
+            seed=seed,
+            warmup_bars=warmup_bars,
+        )
+
+    def _compute_lead_lag_variant_pbo(
+        self,
+        window: np.ndarray,
+        rm_window: np.ndarray | None,
+        *,
+        lag_bars: int,
+        S: int,
+        seed: int,
+        scope_id: str | None = None,
+        half_spreads: str | float | np.ndarray = "roll",
+        warmup_bars: int = 0,
+    ) -> tuple[float | None, int, str]:
+        """Compute CSCV PBO over the pre-registered lead-lag grid."""
+        w = np.asarray(window, float)
+        grid = cfg.s4_variant_grid_lead_lag(lag_bars, scope_id)
+        digest = cfg.s4_variant_grid_lead_lag_digest(lag_bars, scope_id)
+        T_use = int(w.shape[0]) if w.ndim >= 1 else 0
+        if T_use < 2 or w.ndim != 2 or w.shape[1] < 2:
+            return None, len(grid), digest
+        return self._run_variant_grid_pbo(
+            grid,
+            digest,
+            lambda v: ll.lead_lag_walk_forward(
+                w,
+                market_returns=rm_window,
+                lag_bars=int(v["lag_bars"]),
+                hold_bars=int(v["hold_bars"]),
+                formation=int(v["formation"]),
+                open_z=float(v["open_z"]),
+                step=int(v["step"]),
+                half_spreads=half_spreads,
+            )["net"],
+            T_use,
+            S=S,
+            seed=seed,
+            warmup_bars=warmup_bars,
+        )
 
     def run_s4(
         self,
@@ -375,20 +441,21 @@ class GauntletRunner:
         seed: int | None = None,
         use_hac: bool = False,
         hac_lag: int | None = None,
+        family: str = "pairs",
+        market_returns: np.ndarray | None = None,
+        lag_bars: int = cfg.LEAD_LAG_DEFAULT_LAG,
+        half_spreads: str | float | np.ndarray = "roll",
+        warmup_bars: int = 0,
     ) -> StageResult:
         """S4 cost-aware walk-forward — v4.2/v4.4: a SCORED stage, not a kill.
-        Records net SR, t_net, MinTRL, T (and on v4.4 canonical horizon scopes
-        `horizon_*`: in-horizon CSCV PBO over S5_VARIANT_GRID + 5-block
-        sub-window consistency) in `detail` (persisted via `detail_json`).
-
-        UNITS (#1): the s4 stage row stores statistic=sr_ann (ANNUALIZED);
-        it stays annualized because every reader of the column (minting tier
-        evidence, decay re-eval) expects sr_ann — the per-bar conversion for
-        the stratum variance happens in Ledger.update_var_stat, not here."""
+        Records net SR, t_net, t_net_robust (non-normal + one-sided HAC),
+        MinTRL, T (and on v4.4 canonical horizon scopes: in-horizon CSCV PBO
+        over the family's variant grid + 5-block sub-window consistency)."""
         r = np.asarray(net_returns, float)
         r = r[np.isfinite(r)]
         T = r.size
         sr_ann = stats.sharpe_ratio(r) if T >= 2 else 0.0
+        robust = stats.sharpe_t_nonnormal_hac(r, lag=hac_lag)
         if use_hac:
             hac = stats.t_stat_sharpe_hac(r, lag=hac_lag)
             t_net = float(hac["t"])
@@ -401,15 +468,23 @@ class GauntletRunner:
             hac_lag_used = int(hac["lag"])
         else:
             t_net = stats.t_stat_sharpe(r)
-            t_eff_raw = float(T)
-            t_eff = float(T)
-            hac_lag_used = 0
+            t_eff_raw = float(robust["t_eff_hac"])
+            t_eff = (
+                min(t_eff_raw, float(T))
+                if math.isfinite(t_eff_raw) and t_eff_raw > 0.0
+                else 0.0
+            )
+            hac_lag_used = int(robust["lag"])
         skew, kurt = stats.skew_kurt(r)
         sr_bar = sr_ann / np.sqrt(cfg.BARS_PER_YEAR)
         min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05)
         tau = cfg.tau_cal(scope_id)
+        is_h = cfg.is_horizon_scope(scope_id)
         detail: dict = {
             "t_net": t_net,
+            "t_net_robust": float(robust["t_robust"]),
+            "nn_var_factor": float(robust["nn_var_factor"]),
+            "hac_var_factor": float(robust["hac_var_factor"]),
             "sr_ann": sr_ann,
             "min_trl": min_trl,
             "T": T,
@@ -417,19 +492,42 @@ class GauntletRunner:
             "kurt": kurt,
             "tau_cal": tau,
         }
-        if use_hac:
+        if use_hac or is_h:
             detail["t_eff"] = t_eff
             detail["t_eff_raw"] = t_eff_raw
             detail["hac_lag"] = hac_lag_used
+        if use_hac:
             detail["use_hac"] = True
-        if cfg.is_horizon_scope(scope_id):
+        if is_h:
             seed_use = self.seed if seed is None else seed
             cscv_s = cfg.horizon_cscv_s(scope_id)
-            pbo, n_cfg, digest = (
-                self._compute_variant_pbo(prices, S=cscv_s, seed=seed_use)
-                if prices is not None
-                else (None, len(cfg.S5_VARIANT_GRID), cfg.s5_variant_grid_digest())
-            )
+            if prices is None:
+                if family == "lead_lag":
+                    grid_n = len(cfg.s4_variant_grid_lead_lag(lag_bars, scope_id))
+                    digest = cfg.s4_variant_grid_lead_lag_digest(lag_bars, scope_id)
+                else:
+                    grid_n = len(cfg.s4_variant_grid(scope_id))
+                    digest = cfg.s4_variant_grid_digest(scope_id)
+                pbo, n_cfg = None, grid_n
+            elif family == "lead_lag":
+                pbo, n_cfg, digest = self._compute_lead_lag_variant_pbo(
+                    prices,
+                    market_returns,
+                    lag_bars=lag_bars,
+                    S=cscv_s,
+                    seed=seed_use,
+                    scope_id=scope_id,
+                    half_spreads=half_spreads,
+                    warmup_bars=warmup_bars,
+                )
+            else:
+                pbo, n_cfg, digest = self._compute_variant_pbo(
+                    prices,
+                    S=cscv_s,
+                    seed=seed_use,
+                    scope_id=scope_id,
+                    warmup_bars=warmup_bars,
+                )
             cons = stats.subwindow_consistency(r, n_blocks=cfg.SUBWINDOW_BLOCKS)
             detail.update({
                 "horizon_years": cfg.horizon_years(scope_id),
@@ -641,31 +739,14 @@ class GauntletRunner:
         # CSCV (S=16) over the pre-registered 9-point S5_VARIANT_GRID_LEAD_LAG
         # Trims the leading max(formation) warmup rows before CSCV so Block 0
         # is pure OOS with zero leading warmup zeros.
-        grid = cfg.s5_variant_grid_lead_lag(W)
-        max_form = max(int(v["formation"]) for v in grid)
-        cols = []
-        for v in grid:
-            wv = ll.lead_lag_walk_forward(
-                window,
-                market_returns=rm_win,
-                lag_bars=int(v["lag_bars"]),
-                hold_bars=int(v["hold_bars"]),
-                formation=int(v["formation"]),
-                open_z=float(v["open_z"]),
-                step=int(v["step"]),
-                half_spreads=half_spreads,
-            )
-            nv = wv["net"]
-            cols.append(
-                nv[np.isfinite(nv)] if nv.size == T_use else np.full(T_use, np.nan)
-            )
-        R = np.full((T_use, len(cols)), np.nan)
-        for j, c in enumerate(cols):
-            k = min(T_use, c.size)
-            R[:k, j] = c[:k]
-        R_cscv = R[max_form:] if T_use > max_form else R[:0]
-        pbo = stats.cscv_pbo(R_cscv, S=cfg.S5_CSCV_S, seed=seed)
-        pbo_grid_digest = cfg.s5_variant_grid_lead_lag_digest(W)
+        pbo, pbo_n_cfg, pbo_grid_digest = self._compute_lead_lag_variant_pbo(
+            window,
+            rm_win,
+            lag_bars=W,
+            S=cfg.S5_CSCV_S,
+            seed=seed,
+            half_spreads=half_spreads,
+        )
 
         sr_ann = stats.sharpe_ratio(net) if net.size >= 2 else 0.0
         hac_lag = max(H - 1, stats.nw_lag(net.size)) if net.size >= 2 else 0
@@ -742,7 +823,7 @@ class GauntletRunner:
                 "admission_epoch": epoch,
                 "min_trl": verdict["min_trl"],
                 "pbo": pbo,
-                "pbo_n_configs": len(grid),
+                "pbo_n_configs": pbo_n_cfg,
                 "pbo_grid_digest": pbo_grid_digest,
                 "pbo_S": cfg.S5_CSCV_S,
                 "p_perm": p_perm,
@@ -784,6 +865,11 @@ class GauntletRunner:
         prices: np.ndarray | None = None,
         scope_id: str = "horizon_5y_top1k",
         s2_B: int = cfg.S2_B,
+        formation: int = 60,
+        open_z: float = 2.0,
+        close_z: float = 0.5,
+        step: int = 120,
+        warmup_bars: int = 0,
         full_prices: np.ndarray | None = None,
         full_spread_returns: np.ndarray | None = None,
         delist_idx: np.ndarray | None = None,
@@ -845,21 +931,43 @@ class GauntletRunner:
 
         # S4 first (its net returns feed S3's skew/kurt and stratum variance).
         # v4.2/v4.4 §2: S4 is SCORED, not a kill — a fail here does NOT short-circuit.
-        wf = stats.walk_forward_returns(prices)
-        net = wf["net"]
-        s4 = self.run_s4(trial_id, net, scope_id, p_perm=s2.p_value,
-                         prices=prices, seed=self.seed)
+        wb = max(0, int(warmup_bars))
+        wf = stats.walk_forward_returns(
+            prices,
+            formation=int(formation),
+            step=int(step),
+            open_z=float(open_z),
+            close_z=float(close_z),
+        )
+        raw_net = wf["net"]
+        if cfg.is_horizon_scope(scope_id) or wb > 0:
+            trim = max(int(formation), wb)
+            net = raw_net[trim:] if raw_net.size > trim else raw_net[:0]
+        else:
+            net = raw_net
+        s4 = self.run_s4(
+            trial_id, net, scope_id, p_perm=s2.p_value,
+            prices=prices, seed=self.seed, warmup_bars=wb,
+        )
         _record_and_emit(s4)
         self.ledger.update_var_stat(scope_id, family=fam)  # refresh N and V from ledger
         s4_bar_met = v42.s4_passed(s4.detail, scope_id)
 
         sr_bar = (s4.detail["sr_ann"] / np.sqrt(cfg.BARS_PER_YEAR))
+        s3_teff = s4.detail.get("t_eff")
         s3 = self.run_s3(
-            trial_id, sr_bar, s4.detail["T"], s2.p_value, scope_id, family=fam
+            trial_id, sr_bar, s4.detail["T"], s2.p_value, scope_id, family=fam,
+            t_eff=(
+                s3_teff
+                if (cfg.is_horizon_scope(scope_id) and s3_teff is not None and s3_teff > 1.0)
+                else None
+            ),
         )
         _record_and_emit(s3)
         s3_pass = s3.status == "pass"
-        s4_score_keys = ("sr_ann", "t_net", "min_trl", "T", "tau_cal",
+        s4_score_keys = ("sr_ann", "t_net", "t_net_robust", "t_eff",
+                         "nn_var_factor", "hac_var_factor",
+                         "min_trl", "T", "tau_cal",
                          "s4_bar_met", "pbo", "subwindow_n_positive",
                          "subwindow_n_blocks", "subwindow_max_share",
                          "consistency_silver_ok", "consistency_platinum_ok")
@@ -955,27 +1063,29 @@ class GauntletRunner:
         formation: int = cfg.LEAD_LAG_DEFAULT_FORMATION,
         open_z: float = cfg.LEAD_LAG_DEFAULT_OPEN_Z,
         step: int = cfg.LEAD_LAG_STEP,
-        scope_id: str = "free_5y_top1k",
+        scope_id: str = "horizon_5y_top1k",
         s2_B: int = cfg.S2_B,
+        warmup_bars: int = 0,
         full_prices: np.ndarray | None = None,
         full_market_returns: np.ndarray | None = None,
         delist_idx: np.ndarray | None = None,
         gamma_true: float | None = None,
         holdout_baseline: dict | None = None,
+        horizon_provenance: dict | None = None,
         half_spreads: str | float | np.ndarray = "roll",
         on_stage=None,
     ) -> dict:
-        """Execute S0 -> S1 -> S2 -> S4 -> S3 -> S5 for a registered `lead_lag`
-        trial (`docs/lead-lag-family-spec.md`).
+        """Execute S0 -> S1 -> S2 -> S4 -> S3 (and legacy S5 on non-horizon
+        scopes with full_prices) for a registered `lead_lag` trial.
 
         * Strict `(family="lead_lag", scope_id)` stratum isolation (never pools
           into `pairs` strata).
         * Mandatory HAC standard errors on S1/S2 (`gamma_hat`) and S4/S5
-          (`t_stat_sharpe_hac` + `T_eff`).
-        * Market-neutralized follower return gating in S4/S5 with Roll
-          half-spread + 1.0 bps market-hedge leg floor; unhedged diagnostic
-          recorded in `s4.detail`.
-        * Delist-masked S5 automatic when `full_prices` is supplied.
+          (`t_stat_sharpe_hac` + `t_net_robust` + `T_eff`).
+        * On v4.4 multi-horizon scopes (`horizon_*`): computes in-horizon CSCV
+          PBO over `s4_variant_grid_lead_lag` + 5-block subwindow consistency,
+          evaluating S0/S1/S2 strictly on the post-warmup discovery window while
+          giving S4 `warmup_bars` of trailing formation warmup.
         """
         trial = self.ledger.get(trial_id)
         if trial.family != "lead_lag":
@@ -985,9 +1095,15 @@ class GauntletRunner:
         adapter = families.get_family("lead_lag")
         W = int(lag_bars)
         H = W if hold_bars is None else int(hold_bars)
+        wb = max(0, int(warmup_bars))
+        is_h = cfg.is_horizon_scope(scope_id)
         P = np.asarray(prices, float)
         mask = s5stats.delist_mask(P, delist_idx)
-        v_start, v_end = s5stats.valid_window_slice(mask)
+        v_start, v_end = (
+            s5stats.common_valid_window(mask, require_active_end=True)
+            if is_h
+            else s5stats.valid_window_slice(mask)
+        )
         T_valid = max(v_end - v_start, 0)
         P_clean = P[v_start:v_end] if T_valid >= 2 else P[:0]
         mask_clean = mask[v_start:v_end] if T_valid >= 2 else mask[:0]
@@ -1000,6 +1116,16 @@ class GauntletRunner:
                 else np.asarray(market_returns, float)[:0]
             )
         )
+        if wb > 0:
+            P_eval = P_clean[wb:] if P_clean.shape[0] > wb else P_clean[:0]
+            mask_eval = mask_clean[wb:] if mask_clean.shape[0] > wb else mask_clean[:0]
+            rm_eval = (
+                None
+                if rm_clean is None
+                else (rm_clean[wb:] if rm_clean.shape[0] > wb else rm_clean[:0])
+            )
+        else:
+            P_eval, mask_eval, rm_eval = P_clean, mask_clean, rm_clean
 
         results: list[StageResult] = []
 
@@ -1010,11 +1136,11 @@ class GauntletRunner:
                 with contextlib.suppress(Exception):
                     on_stage(sr)
 
-        # S0: real-data sanity + optional planted fixture calibration
+        # S0: real-data sanity + optional planted fixture calibration (post-warmup only)
         # Strictly allowlist non-directional metadata on persisted/emitted detail.
         s0_raw = adapter.s0_calibrate(
-            prices=P_clean,
-            market_returns=rm_clean,
+            prices=P_eval,
+            market_returns=rm_eval,
             lag_bars=W,
             hold_bars=H,
             formation=formation,
@@ -1054,10 +1180,10 @@ class GauntletRunner:
         if s0.status == "fail":
             return self._verdict(trial_id, results, killed_at="s0")
 
-        # Demeaned pre-delist returns for S1 and S2
-        r_valid = s5stats.valid_returns(P_clean, None, mask_clean)
-        ra_tilde = ll.demean_returns(r_valid[:, 0], rm_clean)
-        rb_tilde = ll.demean_returns(r_valid[:, 1], rm_clean)
+        # Demeaned pre-delist discovery returns for S1 and S2
+        r_valid = s5stats.valid_returns(P_eval, None, mask_eval)
+        ra_tilde = ll.demean_returns(r_valid[:, 0], rm_eval)
+        rb_tilde = ll.demean_returns(r_valid[:, 1], rm_eval)
 
         # S1: HAC |t_HAC(gamma_hat)| >= 2.0
         s1_raw = adapter.s1_screen(
@@ -1119,7 +1245,9 @@ class GauntletRunner:
             step=step,
             half_spreads=half_spreads,
         )
-        net = wf["net_oos"]
+        trim_ll = max(int(wf["oos_start"]), wb)
+        full_net = wf["net"]
+        net = full_net[trim_ll:] if full_net.size > trim_ll else full_net[:0]
         net_fin = net[np.isfinite(net)]
         hac_lag_s4 = max(H - 1, stats.nw_lag(net_fin.size)) if net_fin.size >= 2 else None
         s4 = self.run_s4(
@@ -1127,11 +1255,19 @@ class GauntletRunner:
             net_fin,
             scope_id,
             p_perm=s2.p_value,
+            prices=P_clean,
+            seed=self.seed,
             use_hac=True,
             hac_lag=hac_lag_s4,
+            family="lead_lag",
+            market_returns=rm_clean,
+            lag_bars=W,
+            half_spreads=half_spreads,
+            warmup_bars=wb,
         )
         # Record unhedged diagnostic alongside market-neutralized primary score
-        raw_net = wf["raw_net_oos"]
+        full_raw = wf["raw_net"]
+        raw_net = full_raw[trim_ll:] if full_raw.size > trim_ll else full_raw[:0]
         raw_fin = raw_net[np.isfinite(raw_net)]
         raw_hac_lag = max(H - 1, stats.nw_lag(raw_fin.size)) if raw_fin.size >= 2 else None
         s4.detail["unhedged_sr_ann"] = (
@@ -1148,19 +1284,26 @@ class GauntletRunner:
         _record_and_emit(s4)
         self.ledger.update_var_stat(scope_id, family="lead_lag")
         s4_bar_met = v42.s4_passed(s4.detail, scope_id)
-        s4_score = {
-            k: s4.detail.get(k)
-            for k in (
-                "sr_ann",
-                "t_net",
-                "t_eff",
-                "min_trl",
-                "T",
-                "tau_cal",
-                "s4_bar_met",
-                "use_hac",
-            )
-        }
+        s4_score_keys = (
+            "sr_ann",
+            "t_net",
+            "t_net_robust",
+            "t_eff",
+            "nn_var_factor",
+            "hac_var_factor",
+            "min_trl",
+            "T",
+            "tau_cal",
+            "s4_bar_met",
+            "use_hac",
+            "pbo",
+            "subwindow_n_positive",
+            "subwindow_n_blocks",
+            "subwindow_max_share",
+            "consistency_silver_ok",
+            "consistency_platinum_ok",
+        )
+        s4_score = {k: s4.detail.get(k) for k in s4_score_keys if k in s4.detail}
 
         # Owner Decision #5 (2026-11-26): Bronze anti-flood guard for lead_lag.
         # Because S1 and S2 both test |t_HAC(gamma_hat)|, minting Bronze requires
@@ -1200,7 +1343,9 @@ class GauntletRunner:
             )
             self.ledger.decide(trial_id, "survivor", cls)
             card_id = self._maybe_mint_card(
-                trial_id, "survivor", cls, holdout_baseline=holdout_baseline
+                trial_id, "survivor", cls,
+                holdout_baseline=holdout_baseline,
+                horizon_provenance=horizon_provenance,
             )
             return {
                 "trial_id": trial_id,
@@ -1210,6 +1355,31 @@ class GauntletRunner:
                 "killed_at": None,
                 "card_id": card_id,
                 "holdout_baseline": holdout_baseline,
+                "horizon_provenance": horizon_provenance,
+                "current_abs_z": wf["current_abs_z"],
+                "s4_score": s4_score,
+            }
+
+        # v4.4 §3.2/§3.4: on canonical multi-horizon scopes (`horizon_*`),
+        # S0-S2 + S4 (incl. in-horizon CSCV PBO + 5-block consistency + HAC) + S3
+        # IS the full horizon-calibrated gauntlet -> validated-green directly.
+        if is_h:
+            cls = "validated-green"
+            self.ledger.decide(trial_id, "survivor", cls)
+            card_id = self._maybe_mint_card(
+                trial_id, "survivor", cls,
+                holdout_baseline=holdout_baseline,
+                horizon_provenance=horizon_provenance,
+            )
+            return {
+                "trial_id": trial_id,
+                "verdict": "survivor",
+                "survivor_class": cls,
+                "stages": results,
+                "killed_at": None,
+                "card_id": card_id,
+                "holdout_baseline": holdout_baseline,
+                "horizon_provenance": horizon_provenance,
                 "current_abs_z": wf["current_abs_z"],
                 "s4_score": s4_score,
             }
@@ -1238,7 +1408,9 @@ class GauntletRunner:
             cls = s5.detail["survivor_class"]
             self.ledger.decide(trial_id, "survivor", cls)
             card_id = self._maybe_mint_card(
-                trial_id, "survivor", cls, holdout_baseline=holdout_baseline
+                trial_id, "survivor", cls,
+                holdout_baseline=holdout_baseline,
+                horizon_provenance=horizon_provenance,
             )
             return {
                 "trial_id": trial_id,
@@ -1249,13 +1421,16 @@ class GauntletRunner:
                 "s5": s5.detail,
                 "card_id": card_id,
                 "holdout_baseline": holdout_baseline,
+                "horizon_provenance": horizon_provenance,
                 "current_abs_z": wf["current_abs_z"],
                 "s4_score": s4_score,
             }
 
         self.ledger.decide(trial_id, "survivor", "on-watch-amber")
         card_id = self._maybe_mint_card(
-            trial_id, "survivor", "on-watch-amber", holdout_baseline=holdout_baseline
+            trial_id, "survivor", "on-watch-amber",
+            holdout_baseline=holdout_baseline,
+            horizon_provenance=horizon_provenance,
         )
         return {
             "trial_id": trial_id,
@@ -1265,6 +1440,7 @@ class GauntletRunner:
             "killed_at": None,
             "card_id": card_id,
             "holdout_baseline": holdout_baseline,
+            "horizon_provenance": horizon_provenance,
             "current_abs_z": wf["current_abs_z"],
             "s4_score": s4_score,
         }

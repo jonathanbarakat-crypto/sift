@@ -50,69 +50,54 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + "/..")
     import importlib
     wh = importlib.import_module("data.warehouse")
+    pit_universe = importlib.import_module("data.universe")
     from sift.cards import CardRegistry
     from sift.cards.minting import CardMinter
     from sift.gauntlet import config as cfg
+    from sift.gauntlet import s5 as s5stats
     from sift.gauntlet import stats
     from sift.gauntlet.runner import GauntletRunner
     from sift.registry import Ledger
 else:
     import importlib
     wh = importlib.import_module("data.warehouse")
+    pit_universe = importlib.import_module("data.universe")
     from ..cards import CardRegistry  # type: ignore
     from ..cards.minting import CardMinter  # type: ignore
     from ..gauntlet import config as cfg  # type: ignore
+    from ..gauntlet import s5 as s5stats  # type: ignore
     from ..gauntlet import stats  # type: ignore
     from ..gauntlet.runner import GauntletRunner  # type: ignore
     from ..registry import Ledger  # type: ignore
 
-SCOPE_ID = "free_1y_top1k"
+SCOPE_ID = "horizon_5y_top1k"
 FAMILY = "pairs"
-ENGINE_VERSION = "gate1-build5/8-first-run"
+ENGINE_VERSION = "gate1-v4.4-first-run"
 
-# data-source -> (vendor label, research_grade). EODHD is the production
-# vendor; yfinance/Yahoo is RESEARCH-ONLY (docs/vendor-licensing.md pull/26,
-# docs/research-feeds.md): no ToS authorization for production redistribution,
-# no delisted lists (survivorship-biased), no SLA.
+# v4.3 / v4.4: single production EODHD PIT vendor; yfinance/research_grade retired.
 SOURCES = {
-    "eodhd": {"vendor": "eodhd", "research_grade": False, "default_scope": "free_1y_top1k"},
-    "yf": {"vendor": "yfinance", "research_grade": True, "default_scope": None},
+    "eodhd": {"vendor": "eodhd", "default_scope": "horizon_5y_top1k"},
 }
-RESEARCH_SCOPE_PREFIX = "research_"
 
 
-def _kfmt(n: int) -> str:
-    return f"{n//1000}k" if n >= 1000 else str(n)
-
-
-def scope_id_for_source(source: str, window: str, top_n: int | None = None,
-                        horizon: str | None = None) -> str:
-    """Derive the honest scope id from source + horizon/window.
-
-    v4.4: when `horizon` is one of ('5y', '10y', '15y', '25y') on production
-    EODHD, returns the canonical `horizon_<H>_top1k` scope id.
-    """
-    spec = SOURCES.get(source)
-    if spec is None:
-        raise ValueError(f"unknown --source {source!r}; expected one of {sorted(SOURCES)}")
-    if not spec["research_grade"]:
-        if horizon is not None:
-            h_key = str(horizon).strip().lower()
-            if h_key not in cfg.DECK_HORIZON_YEARS:
-                raise ValueError(
-                    f"unknown --horizon {horizon!r}; expected one of "
-                    f"{sorted(cfg.DECK_HORIZON_YEARS)}"
-                )
-            return cfg.horizon_scope_for_years(cfg.DECK_HORIZON_YEARS[h_key])
-        return spec["default_scope"]
-    tag = window
-    if top_n:
-        tag += f"_top{_kfmt(top_n)}"
-    return f"{RESEARCH_SCOPE_PREFIX}{tag}"
-
-
-def source_is_research(source: str) -> bool:
-    return bool(SOURCES.get(source, {}).get("research_grade"))
+def scope_id_for_source(source: str = "eodhd", window: str | None = None,
+                        top_n: int | None = None,
+                        horizon: str | None = "5y") -> str:
+    """Derive the canonical v4.4 production scope id for EODHD PIT data."""
+    del window, top_n
+    if source not in SOURCES:
+        raise ValueError(
+            f"unsupported/retired --source {source!r}; expected one of {sorted(SOURCES)}"
+        )
+    if horizon is not None:
+        h_key = str(horizon).strip().lower()
+        if h_key not in cfg.DECK_HORIZON_YEARS:
+            raise ValueError(
+                f"unknown --horizon {horizon!r}; expected one of "
+                f"{sorted(cfg.DECK_HORIZON_YEARS)}"
+            )
+        return cfg.horizon_scope_for_years(cfg.DECK_HORIZON_YEARS[h_key])
+    return SOURCES[source]["default_scope"]
 
 
 def log(msg: str) -> None:
@@ -250,19 +235,18 @@ def register_trial(ledger: Ledger, params: dict, vintage: str, provenance: str =
 def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
               max_pairs: int, formation: int, s2_B: int, measurements_path: str,
               exchange: str = "US", max_universe: int = 1000,
-              source: str = "eodhd", window: str = "1y",
-              horizon: str | None = None,
+              source: str = "eodhd",
+              horizon: str | None = "5y",
               holdout_bars: int = 0,
               cards_path: str | None = None) -> dict:
     t_start = time.perf_counter()
     vintage = wh.read_vintage(warehouse_root) or "no-vintage"
-    scope_id = scope_id_for_source(
-        source, window, top_n=max_universe if source != "eodhd" else None,
-        horizon=horizon,
-    )
-    research = source_is_research(source)
-    log(f"data vintage: {vintage[:16]}…  scope={scope_id} family={FAMILY} source={source}"
-        + ("  [RESEARCH-GRADE: yfinance/Yahoo — not production data]" if research else ""))
+    is_research_wh, _ = pit_universe.vintage_is_research(warehouse_root)
+    if is_research_wh:
+        raise SystemExit("refusing to run on retired research-grade/yfinance warehouse vintage")
+    scope_id = scope_id_for_source(source, horizon=horizon)
+    required_bars = cfg.scope_T(scope_id)
+    log(f"data vintage: {vintage[:16]}…  scope={scope_id} family={FAMILY} source={source}")
 
     uni = pd.read_parquet(universe_path)
     symbols = [s for s in uni["symbol"].tolist()][:max_universe]
@@ -274,14 +258,6 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
         raise SystemExit("need at least 2 symbols with overlapping bars")
 
     # -- 12m HOLDOUT (locked, never used for tuning) --------------------------
-    # `--holdout-bars N` locks the most recent N trading days out of the
-    # S0-S4 discovery/walk-forward window: discovery + walk-forward run on
-    # prices[:T-N] only. Survivors are then evaluated ONCE on the frozen
-    # holdout prices[T-N:] — that single frozen-holdout evaluation is the
-    # mint-time live-baseline, persisted on the minted card (soundness #10;
-    # needs `--cards` so a CardMinter is wired). The holdout is NEVER used
-    # for tuning, screening, or threshold selection (owner decision
-    # 2026-11-17); it only measures survivors after they are chosen.
     holdout_start = None
     holdout = None
     if holdout_bars and holdout_bars > 0:
@@ -299,9 +275,15 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
             f"never used for tuning")
     else:
         discovery_prices = prices
+    if discovery_prices.shape[0] < required_bars:
+        raise SystemExit(
+            f"insufficient discovery history {discovery_prices.shape[0]} < required "
+            f"{required_bars} for scope {scope_id}"
+        )
 
-    rets = np.zeros_like(discovery_prices)
-    rets[1:] = np.diff(np.log(discovery_prices), axis=0)
+    disc_slice = discovery_prices[-required_bars:]
+    rets = np.zeros_like(disc_slice)
+    rets[1:] = np.diff(np.log(disc_slice), axis=0)
     corr = corr_matrix(rets[1:])
     n = corr.shape[0]
     corr_bytes = n * n * 8
@@ -346,6 +328,11 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
     unique_cost_calls, cached_cost_calls = [], []
     rows = []
     holdout_rows = []
+    max_form = max(
+        int(formation),
+        max(int(v["formation"]) for v in cfg.s4_variant_grid(scope_id)),
+    )
+    h_years = cfg.horizon_years(scope_id)
     for k, (i, j) in enumerate(cand):
         si, sj = kept[i], kept[j]
         params = {"pair": [si, sj], "formation": formation, "s2_B": s2_B,
@@ -354,6 +341,32 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
             # the skip-list key carries the holdout so a holdout run can never
             # collide with a full-window run of the same pair
             params["holdout_bars"] = int(holdout_bars)
+        pair_disc = discovery_prices[:, [i, j]]
+        disc_mask = s5stats.delist_mask(pair_disc)
+        w_start, w_end = s5stats.common_valid_window(
+            disc_mask, require_active_end=True
+        )
+        valid_disc = pair_disc[w_start:w_end]
+        if valid_disc.shape[0] < required_bars:
+            continue
+        wb = min(valid_disc.shape[0] - required_bars, max_form)
+        s4_pair = valid_disc[-(required_bars + wb):]
+        eval_pair = valid_disc[-required_bars:]
+        avail_horizons = [
+            h for h in (5, 10, 15, 25)
+            if valid_disc.shape[0] >= h * cfg.BARS_PER_YEAR
+        ]
+        if h_years == 25:
+            h_status = "full_depth"
+        elif h_years is not None and any(h > h_years for h in avail_horizons):
+            h_status = "deeper_available"
+        else:
+            h_status = "listing_limited"
+        horizon_provenance = {
+            "horizon_years": h_years,
+            "available_horizons": avail_horizons,
+            "history_status": h_status,
+        }
         trial, cached, reg_dt = register_trial(ledger, params, vintage, scope_id=scope_id)
         t0 = time.perf_counter()
         if cached:
@@ -364,7 +377,7 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
                          "wall_s": cached_t[-1], "calls": 0.0,
                          "verdict": ledger.get(trial.trial_id).verdict})
             continue
-        ps = pair_series(discovery_prices, i, j, formation)
+        ps = pair_series(eval_pair, 0, 1, formation)
         # soundness #10: compute the frozen-holdout live-baseline BEFORE the
         # gauntlet runs so it can be persisted on the minted card (the holdout
         # is evaluation-only: it is measured once here, never read by S0-S4).
@@ -375,29 +388,24 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
                                    holdout_start_bar=int(holdout_start))
             if hb is not None:
                 holdout_baseline = hb
-        # S0 harness calibration on real data (finding #14, doc-only): the
-        # harness must recover the pair's own OLS hedge computed on LEVELS
-        # (the convention S0's ols_hedge_ratio asserts on), so beta_true =
-        # beta_levels — on real data this beta assertion is therefore
-        # TAUTOLOGICAL (beta_hat - beta_true = 0.0 exactly). The genuine
-        # real-data gate is the finite-half-life (mean-reversion) check: an
-        # explosive spread (phi_hat > 1 -> half-life = inf) FAILS S0. The
-        # planted AR(1) fixture (F-PAIR) remains the real calibration of
-        # both assertions. The half-life is measured and recorded, not a
-        # planted constant on real data.
         _, hl_hat = stats.estimate_ar1(ps["spread"])
         res = runner.run_gauntlet(
             trial.trial_id,
-            fixture_x=discovery_prices[:, i], fixture_y=discovery_prices[:, j],
+            fixture_x=eval_pair[:, 0], fixture_y=eval_pair[:, 1],
             beta_true=ps["beta_levels"], half_life_true=hl_hat if math.isfinite(hl_hat) else 1e9,
             fixture_spread=ps["spread"],
             excess_returns=ps["spread_returns"][1:],
             perm_series=ps["spread_returns"][1:],
             perm_statistic_fn=stats.mean_reversion_stat,
-            prices=discovery_prices[:, [i, j]],
+            prices=s4_pair,
             scope_id=scope_id,
             s2_B=s2_B,
+            formation=formation,
+            open_z=2.0,
+            close_z=0.5,
+            warmup_bars=wb,
             holdout_baseline=holdout_baseline,
+            horizon_provenance=horizon_provenance,
         )
         dt = time.perf_counter() - t0 + reg_dt
         unique_t.append(dt)
@@ -464,9 +472,9 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
     summary = ledger_summary(ledger)
     meas = {
         "scope": scope_id, "family": FAMILY, "data_vintage": vintage,
-        "source": source, "research_grade": research,
+        "source": source,
         "window_bars": int(prices.shape[0]), "universe_size": int(prices.shape[1]),
-        "discovery_bars": int(discovery_prices.shape[0]),
+        "discovery_bars": int(required_bars),
         "holdout_bars": int(holdout_bars) if holdout_start is not None else 0,
         "holdout_start_bar": int(holdout_start) if holdout_start is not None else None,
         "holdout_rows": holdout_rows,
@@ -488,14 +496,7 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
         "ledger": summary,
         "rows": rows,
         "ran_utc": datetime.now(timezone.utc).isoformat(),
-        "note": ("S5 registry_depth needs the production full-window feed — s5 rows stay "
-                 "pending/amber on any non-production vintage (free EODHD 1y OR yfinance "
-                 "research 5y). "
-                 + ("This run is RESEARCH-GRADE (yfinance/Yahoo): active-only universe, "
-                    "survivorship-biased, delist_idx unavailable, scope "
-                    f"{scope_id} — never labeled free_1y_top1k/pro_full."
-                    if research else
-                    "free tier covers ~last 1y EOD only; scope labeled free_1y_top1k, NOT 5y.")),
+        "note": f"v4.4 canonical EODHD PIT multi-horizon run ({scope_id}, {required_bars} discovery bars).",
     }
     os.makedirs(os.path.dirname(measurements_path), exist_ok=True)
     with open(measurements_path, "w") as f:
@@ -536,13 +537,9 @@ def main(argv=None) -> int:
     ap.add_argument("--formation", type=int, default=60)
     ap.add_argument("--s2-B", type=int, default=cfg.S2_B)
     ap.add_argument("--source", default="eodhd", choices=sorted(SOURCES),
-                    help="data source: 'eodhd' (production vendor, default) or 'yf' "
-                         "(yfinance/Yahoo RESEARCH-ONLY — scope id gets a research_ prefix)")
-    ap.add_argument("--horizon", default=None, choices=["5y", "10y", "15y", "25y"],
+                    help="data source: 'eodhd' (production PIT vendor)")
+    ap.add_argument("--horizon", default="5y", choices=["5y", "10y", "15y", "25y"],
                     help="v4.4 canonical EODHD multi-horizon scope (5y/10y/15y/25y -> horizon_<H>_top1k)")
-    ap.add_argument("--window", default="1y",
-                    help="window tag used to derive the scope id for research sources "
-                         "(e.g. '5y' -> research_5y_top<N>; default '1y'; ignored for eodhd)")
     ap.add_argument("--holdout-bars", type=int, default=252,
                     help="lock the most recent N trading days out of S0-S4 "
                          "discovery/walk-forward; survivors are evaluated ONCE on "
@@ -559,7 +556,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     run_pairs(args.warehouse, args.universe, args.ledger, args.max_pairs,
               args.formation, args.s2_B, args.measurements, max_universe=args.max_universe,
-              source=args.source, window=args.window, horizon=args.horizon,
+              source=args.source, horizon=args.horizon,
               holdout_bars=args.holdout_bars, cards_path=args.cards)
     return 0
 

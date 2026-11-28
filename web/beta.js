@@ -249,7 +249,7 @@
 
   function fillScopeSelect(el, scopes, availYears, defVal) {
     clearEl(el);
-    var availSet = Array.isArray(availYears) ? availYears : null;
+    var availSet = (Array.isArray(availYears) && availYears.length > 0) ? availYears : null;
     scopes.forEach(function (sid) {
       var label = HORIZON_LABELS[sid] || String(sid);
       var m = /^horizon_(\d+)y_/.exec(String(sid));
@@ -450,6 +450,17 @@
   if ($("family-select")) {
     $("family-select").addEventListener("change", applyFamilyControls);
   }
+  if ($("scope-select")) {
+    $("scope-select").addEventListener("change", function () {
+      var sid = $("scope-select").value;
+      if (state.subspacesByHorizon && state.subspacesByHorizon[sid]) {
+        state.subspaces = state.subspacesByHorizon[sid];
+        populateSlotSelect($("slot-a-mode"));
+        populateSlotSelect($("slot-b-mode"));
+      }
+      updateSlotUI();
+    });
+  }
   ["slot-a-mode", "slot-b-mode"].forEach(function (id) {
     $(id).addEventListener("change", updateSlotUI);
   });
@@ -583,7 +594,10 @@
   function renderStages(stageList) {
     var map = {};
     (stageList || []).forEach(function (s) { map[s.stage] = s; });
-    var order = ["s0", "s1", "s2", "s4", "s3", "s5"];
+    var order = ["s0", "s1", "s2", "s4", "s3"];
+    if (map.s5 && map.s5.status !== "pending") {
+      order.push("s5");
+    }
     var wrap = $("live-stages");
     clearEl(wrap);
     order.forEach(function (st) {
@@ -608,6 +622,9 @@
     }
     if (map.s5 && map.s5.status !== "pending") {
       $("seg-s5").className = "ceremony-seg " + (map.s5.status === "pass" ? "active-s5" : "active-amber");
+    } else if (map.s3 && map.s4) {
+      var hOk = map.s3.status === "pass" && map.s4.status === "pass";
+      $("seg-s5").className = "ceremony-seg " + (hOk ? "active-s5" : "active-amber");
     }
   }
 
@@ -956,10 +973,7 @@
       var body = mk("div", { className: "body" });
       body.appendChild(mk("div", { className: "mono fine-print", style: "margin:0 0 6px" }, f.card_id + " · " + f.family + " · " + f.scope_id));
       if (f.history_status_label) {
-        var availTxt = (f.available_horizons && f.available_horizons.length)
-          ? (" · available: " + f.available_horizons.map(function (h) { return h + "Y"; }).join(" / "))
-          : "";
-        body.appendChild(mk("div", { className: "mono fine-print", style: "margin:0 0 10px" }, "Depth: " + f.history_status_label + availTxt));
+        body.appendChild(mk("div", { className: "mono fine-print", style: "margin:0 0 10px" }, "Depth: " + f.history_status_label));
       }
       body.appendChild(mk("p", { className: "explainer" }, f.explainer || ""));
 

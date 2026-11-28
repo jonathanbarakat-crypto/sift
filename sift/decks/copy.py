@@ -535,6 +535,8 @@ def build_deck_artifact(
     deck_id: str,
     bucket: str,
     rank: str | None,
+    horizon_bucket: str | None = None,
+    effective_horizon_years: int | None = None,
     stage_stats: dict | None = None,
     watermark_handle: str,
     now: float,
@@ -550,9 +552,27 @@ def build_deck_artifact(
     rank_label = (
         deck_rank_label(rank, handle=handle) if rank is not None else None
     )
+    hb_clean = (
+        str(horizon_bucket).strip().lower()
+        if horizon_bucket is not None
+        else None
+    )
+    eff_h = (
+        int(effective_horizon_years)
+        if effective_horizon_years is not None
+        else None
+    )
+    h_label = (
+        deck_horizon_label(hb_clean, effective_horizon_years=eff_h, handle=handle)
+        if hb_clean is not None
+        else None
+    )
     artifact = {
         "deck_id": deck_id,
         "bucket": bucket,  # pre-registered grid label
+        "horizon_bucket": hb_clean,
+        "effective_horizon_years": eff_h,
+        "horizon_label": h_label,
         "rank": (str(rank).strip().upper() if rank is not None else None),
         "rank_label": rank_label,
         "explainer": deck_explainer(bucket=bucket, handle=handle),

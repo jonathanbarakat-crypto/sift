@@ -206,18 +206,19 @@ class Ledger:
         rho_bar / epoch, and trial gains the beta flag column. Existing DBs
         get the columns via ALTER TABLE; CREATE TABLE IF NOT EXISTS above
         already has them for new DBs."""
-        existing = {r[1] for r in self.con.execute(
-            "PRAGMA table_info(stage_result)").fetchall()}
-        for col, decl in (("n_eff", "REAL"), ("rho_bar", "REAL"),
-                          ("epoch", "INTEGER"), ("detail_json", "TEXT")):
-            if col not in existing:
+        with db.transaction(self.con):
+            existing = {r[1] for r in self.con.execute(
+                "PRAGMA table_info(stage_result)").fetchall()}
+            for col, decl in (("n_eff", "REAL"), ("rho_bar", "REAL"),
+                              ("epoch", "INTEGER"), ("detail_json", "TEXT")):
+                if col not in existing:
+                    self.con.execute(
+                        f"ALTER TABLE stage_result ADD COLUMN {col} {decl}")
+            trial_cols = {r[1] for r in self.con.execute(
+                "PRAGMA table_info(trial)").fetchall()}
+            if "beta" not in trial_cols:
                 self.con.execute(
-                    f"ALTER TABLE stage_result ADD COLUMN {col} {decl}")
-        trial_cols = {r[1] for r in self.con.execute(
-            "PRAGMA table_info(trial)").fetchall()}
-        if "beta" not in trial_cols:
-            self.con.execute(
-                "ALTER TABLE trial ADD COLUMN beta INTEGER NOT NULL DEFAULT 0")
+                    "ALTER TABLE trial ADD COLUMN beta INTEGER NOT NULL DEFAULT 0")
         # Multi-family stratum isolation (docs/lead-lag-family-spec.md §5):
         # legacy ledgers keyed stratum_stats by (scope_id) and stratum_epoch by
         # (scope_id, epoch). Recreate with PRIMARY KEY (family, scope_id[, epoch])

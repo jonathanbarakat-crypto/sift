@@ -57,7 +57,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -139,27 +141,63 @@ def spec_hash_of(spec: dict) -> str:
     return hashlib.sha256(canonical_spec_json(spec).encode()).hexdigest()
 
 
-def _default_secret() -> bytes:
-    """Server-side HMAC secret. Env var first (deployment), else a local
-    dev secret file (gitignored pattern: *.card-secret), else an ephemeral
-    in-memory secret (dev/test only — ids won't survive a restart, and a
-    loud warning is emitted so production never silently runs on it; tests
-    set SIFT_CARD_HMAC_SECRET explicitly). Never logged, never committed."""
-    env = os.environ.get("SIFT_CARD_HMAC_SECRET")
+def _default_secret(
+    data_dir: Path | None = None,
+    *,
+    env_var: str = "SIFT_CARD_HMAC_SECRET",
+) -> bytes:
+    """Server-side HMAC secret. Env var first (deployment), else configured
+    secret file / persistent ``data_dir/.card-hmac-secret`` (created atomically
+    with 0o600 in non-production), else fail closed in production."""
+    env = os.environ.get(env_var)
     if env:
         return env.encode()
-    path = Path(os.environ.get("SIFT_CARD_HMAC_SECRET_FILE", ".card-hmac-secret"))
-    if path.exists():
-        return path.read_bytes().strip()
+    if env_var != "SIFT_CARD_HMAC_SECRET":
+        fallback_env = os.environ.get("SIFT_CARD_HMAC_SECRET")
+        if fallback_env:
+            return fallback_env.encode()
+    env_file = os.environ.get("SIFT_CARD_HMAC_SECRET_FILE")
+    if env_file:
+        path: Path | None = Path(env_file)
+    elif data_dir is not None and str(data_dir) != ":memory:":
+        path = Path(data_dir) / ".card-hmac-secret"
+    else:
+        path = None
+    if path is not None and path.exists():
+        raw = path.read_bytes().strip()
+        if raw:
+            return raw
     if os.environ.get("SIFT_ENV", "dev") == "production":
         raise RuntimeError(
             "no card HMAC secret configured in production: set SIFT_CARD_HMAC_SECRET"
             " or SIFT_CARD_HMAC_SECRET_FILE — refusing to mint with an ephemeral secret"
         )
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        generated = secrets.token_hex(32).encode("ascii")
+        try:
+            fd = os.open(
+                str(path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            try:
+                os.write(fd, generated + b"\n")
+            finally:
+                os.close(fd)
+            os.chmod(path, 0o600)
+            return generated
+        except FileExistsError:
+            raw = path.read_bytes().strip()
+            if raw:
+                return raw
     import sys
-    print("WARNING: sift cards using ephemeral dev HMAC secret "
-          "(set SIFT_CARD_HMAC_SECRET for real deployments)", file=sys.stderr)
-    return b"sift-dev-ephemeral-secret-not-for-production"
+    print(
+        "WARNING: sift using per-process ephemeral dev HMAC secret "
+        "(set SIFT_CARD_HMAC_SECRET or pass data_dir for persistent ids)",
+        file=sys.stderr,
+    )
+    return secrets.token_bytes(32)
 
 
 @dataclass(frozen=True)
@@ -208,6 +246,7 @@ def tier_from_stats(dsr: float | None, t_net_full: float | None,
                     s5_pass: bool = False,
                     scope_id: str | None = None,
                     t_net: float | None = None,
+                    t_net_robust: float | None = None,
                     pbo: float | None = None,
                     consistency_silver_ok: bool | None = None,
                     consistency_platinum_ok: bool | None = None) -> str:
@@ -217,38 +256,44 @@ def tier_from_stats(dsr: float | None, t_net_full: float | None,
     only, enforced separately in CardRegistry.mint).
 
     v4.4 canonical multi-horizon scopes (`horizon_{5,10,15,25}y_top1k`):
-    All four tiers are achievable at every horizon using the exact Bayesian
-    credibility-scaled |t_net| hurdles (`gcfg.horizon_t_hurdle`), in-horizon
-    CSCV PBO <= 0.5, and 5-block sub-window consistency:
-    - platinum: s4_pass AND pbo <= 0.5 AND consistency_platinum_ok AND
-                |t_net| >= horizon_t_hurdle(4.0, scope_id) AND p_perm <= 0.01
-    - gold:     s4_pass AND pbo <= 0.5 AND consistency_silver_ok AND
-                |t_net| >= horizon_t_hurdle(3.0, scope_id) AND p_perm <= 0.01
-    - silver:   s4_pass AND pbo <= 0.5 AND consistency_silver_ok AND
-                |t_net| >= horizon_t_hurdle(3.0, scope_id) AND p_perm <= 0.05
-    - bronze:   S0-S2 pass (anything below silver).
-
-    Legacy / non-horizon scopes preserve v4.2 full-depth bars verbatim.
-    Missing stats never inflate: any None component fails closed.
-    """
+    Uses `t_net_robust` (non-normal + one-sided HAC) when supplied, falling
+    back to `t_net`/`t_net_full`, against `gcfg.horizon_t_hurdle`, plus
+    CSCV PBO <= 0.5 and 5-block sub-window consistency. Missing or non-finite
+    stats fail closed."""
     if scope_id is not None and gcfg.is_horizon_scope(scope_id):
-        t_val = t_net if t_net is not None else t_net_full
-        if (t_val is None or p_perm is None or pbo is None
-                or not s4_pass or pbo > gcfg.S4_PBO_MAX
-                or not consistency_silver_ok):
+        t_val = (
+            t_net_robust
+            if t_net_robust is not None
+            else (t_net if t_net is not None else t_net_full)
+        )
+        if (
+            t_val is None
+            or p_perm is None
+            or pbo is None
+            or not (
+                math.isfinite(float(t_val))
+                and math.isfinite(float(p_perm))
+                and math.isfinite(float(pbo))
+            )
+            or not s4_pass
+            or float(pbo) > gcfg.S4_PBO_MAX
+            or not consistency_silver_ok
+        ):
             return "bronze"
         tau_sg = gcfg.horizon_t_hurdle(gcfg.S4_T_NET_FULL, scope_id)
         tau_plat = gcfg.horizon_t_hurdle(4.0, scope_id)
-        if (abs(t_val) >= tau_plat and p_perm <= 0.01
+        if (abs(float(t_val)) >= tau_plat and float(p_perm) <= 0.01
                 and bool(consistency_platinum_ok)):
             return "platinum"
-        if abs(t_val) >= tau_sg and p_perm <= 0.01:
+        if abs(float(t_val)) >= tau_sg and float(p_perm) <= 0.01:
             return "gold"
-        if abs(t_val) >= tau_sg and p_perm <= 0.05:
+        if abs(float(t_val)) >= tau_sg and float(p_perm) <= 0.05:
             return "silver"
         return "bronze"
 
     if t_net_full is None or p_perm is None:
+        return "bronze"
+    if not (math.isfinite(float(t_net_full)) and math.isfinite(float(p_perm))):
         return "bronze"
     if (s4_pass and s5_pass and abs(t_net_full) >= 4.0
             and p_perm <= 0.01):
@@ -296,39 +341,40 @@ class CardRegistry:
             self.con = db.connect(self.db_path)
             self._owns_con = True
         self.con.executescript(_SCHEMA_SQL)
-        # migration: older card DBs predate the minted_bar anchor column
-        cols = {r[1] for r in self.con.execute("PRAGMA table_info(card)").fetchall()}
-        if "minted_bar" not in cols:
+        with db.transaction(self.con):
+            # migration: older card DBs predate the minted_bar anchor column
+            cols = {r[1] for r in self.con.execute("PRAGMA table_info(card)").fetchall()}
+            if "minted_bar" not in cols:
+                self.con.execute(
+                    "ALTER TABLE card ADD COLUMN minted_bar INTEGER NOT NULL DEFAULT 0"
+                )
+            # v4.2 §3 migration: mint-time admission-evidence context columns
+            for col, decl in (("mint_dsr", "REAL"), ("mint_sr_star", "REAL"),
+                              ("mint_n_stratum", "INTEGER")):
+                if col not in cols:
+                    self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
+            # sift #59 migration: A.3 independent-N admission context columns
+            for col, decl in (("mint_n_eff", "REAL"), ("mint_rho_bar", "REAL"),
+                              ("mint_epoch", "INTEGER")):
+                if col not in cols:
+                    self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
+            # soundness #10 + v4.4 migration: mint-time holdout & horizon columns
+            for col, decl in (("baseline_t_net", "REAL"),
+                              ("baseline_sr_ann", "REAL"),
+                              ("baseline_holdout_bars", "INTEGER"),
+                              ("connection_key", "TEXT"),
+                              ("horizon_years", "INTEGER"),
+                              ("history_status", "TEXT"),
+                              ("available_horizons_json", "TEXT")):
+                if col not in cols:
+                    self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
             self.con.execute(
-                "ALTER TABLE card ADD COLUMN minted_bar INTEGER NOT NULL DEFAULT 0"
+                "CREATE INDEX IF NOT EXISTS idx_card_conn_key ON card(connection_key)"
             )
-        # v4.2 §3 migration: mint-time admission-evidence context columns
-        for col, decl in (("mint_dsr", "REAL"), ("mint_sr_star", "REAL"),
-                          ("mint_n_stratum", "INTEGER")):
-            if col not in cols:
-                self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
-        # sift #59 migration: A.3 independent-N admission context columns
-        # (additive, idempotent — same pattern as the v4.2 columns above)
-        for col, decl in (("mint_n_eff", "REAL"), ("mint_rho_bar", "REAL"),
-                          ("mint_epoch", "INTEGER")):
-            if col not in cols:
-                self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
-        # soundness #10 migration: mint-time holdout baseline columns
-        # (additive, idempotent — same pattern as minted_bar above)
-        for col, decl in (("baseline_t_net", "REAL"),
-                          ("baseline_sr_ann", "REAL"),
-                          ("baseline_holdout_bars", "INTEGER"),
-                          ("connection_key", "TEXT"),
-                          ("horizon_years", "INTEGER"),
-                          ("history_status", "TEXT"),
-                          ("available_horizons_json", "TEXT")):
-            if col not in cols:
-                self.con.execute(f"ALTER TABLE card ADD COLUMN {col} {decl}")
-        self.con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_card_conn_key ON card(connection_key)"
+        data_dir = self.db_path.parent if str(self.db_path) != ":memory:" else None
+        self._secret = (
+            secret if secret is not None else _default_secret(data_dir=data_dir)
         )
-        db.maybe_commit(self.con)
-        self._secret = secret if secret is not None else _default_secret()
 
     def __enter__(self) -> "CardRegistry":
         return self
@@ -349,16 +395,32 @@ class CardRegistry:
         return "card-" + mac.hexdigest()
 
     def connection_key_for(self, connection_identity: dict) -> str:
-        """Opaque cross-horizon connection key (v4.4 §4.2):
-        HMAC-SHA256(secret, canonical_identity) excluding scope/horizon.
-        Links cards of the same underlying connection across 5Y/10Y/15Y/25Y
-        for deck deduplication and vault grouping without ever exposing tickers."""
-        mac = hmac.new(
-            self._secret,
-            canonical_spec_json(connection_identity).encode(),
-            hashlib.sha256,
+        """Opaque cross-horizon DB-internal connection key (v4.4 §4.2):
+        domain-tagged HMAC-SHA256 excluding scope/horizon. Kept strictly
+        server-internal for deck deduplication; never exposed directly to web
+        clients or shareable card faces."""
+        payload = b"conn:v1:" + canonical_spec_json(connection_identity).encode("utf-8")
+        mac = hmac.new(self._secret, payload, hashlib.sha256)
+        return "conn-v1-" + mac.hexdigest()
+
+    def owner_connection_group_key(
+        self,
+        connection_key: str | None,
+        owner_handle: str,
+    ) -> str | None:
+        """Owner-scoped HMAC grouping key emitted ONLY on authenticated owner
+        endpoints (`/api/vault`, `/api/cards`), preventing cross-user oracle
+        correlation of global `connection_key`s."""
+        if not connection_key:
+            return None
+        payload = (
+            b"cgrp:v1:"
+            + str(owner_handle).encode("utf-8")
+            + b"\x00"
+            + str(connection_key).encode("utf-8")
         )
-        return "conn-" + mac.hexdigest()
+        mac = hmac.new(self._secret, payload, hashlib.sha256)
+        return "cgrp-v1-" + mac.hexdigest()
 
     # -- minting --------------------------------------------------------------
 
@@ -369,6 +431,7 @@ class CardRegistry:
              p_perm: float | None, now: float | None = None,
              minted_bar: int = 0, s4_pass: bool = False,
              s5_pass: bool = False,
+             s3_pass: bool | None = None,
              sr_star: float | None = None,
              n_stratum: int | None = None,
              n_eff: float | None = None,
@@ -382,6 +445,7 @@ class CardRegistry:
              history_status: str | None = None,
              available_horizons: list[int] | tuple[int, ...] | None = None,
              t_net: float | None = None,
+             t_net_robust: float | None = None,
              pbo: float | None = None,
              consistency_silver_ok: bool | None = None,
              consistency_platinum_ok: bool | None = None) -> Card:
@@ -439,12 +503,13 @@ class CardRegistry:
         tier = tier_from_stats(
             dsr, t_net_full, p_perm,
             s4_pass=s4_pass, s5_pass=s5_pass,
-            scope_id=scope_id, t_net=t_net, pbo=pbo,
+            scope_id=scope_id, t_net=t_net, t_net_robust=t_net_robust,
+            pbo=pbo,
             consistency_silver_ok=consistency_silver_ok,
             consistency_platinum_ok=consistency_platinum_ok,
         )
-        if not mint_admission_gate(dsr):
-            tier = "bronze"   # DSR < 0.95 at mint-time N -> max bronze
+        if not mint_admission_gate(dsr) or (s3_pass is False):
+            tier = "bronze"   # S3 BH-FDR / DSR fail -> max bronze
 
         h_years = (
             int(horizon_years)

@@ -449,17 +449,19 @@ def deck_gauntlet(
     code fed n_eff into expected_max_sharpe (lower luck ceiling for fewer
     bets -> EASIER bar), which was backwards.
     """
-    r = np.asarray(net_returns, float)
-    r = r[np.isfinite(r)]
+    r_raw = np.asarray(net_returns, float)
+    eval_scope = effective_scope_id or scope_id
+    tau = cfg.tau_cal(eval_scope)
+    T_scope = cfg.scope_T(eval_scope)
+    is_h_eval = cfg.is_horizon_scope(eval_scope)
+    finite_ok = bool(r_raw.ndim == 1 and r_raw.size >= 2 and np.all(np.isfinite(r_raw)))
+    r = r_raw[np.isfinite(r_raw)] if r_raw.ndim == 1 else np.zeros(0)
     T = int(r.size)
     sr_ann = stats.sharpe_ratio(r, bars_per_year=bars_per_year) if T >= 2 else 0.0
     t_net = stats.t_stat_sharpe(r) if T >= 2 else 0.0
     skew, kurt = stats.skew_kurt(r) if T >= 4 else (0.0, 3.0)
     sr_bar = sr_ann / math.sqrt(bars_per_year) if T >= 2 else 0.0
     min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05) if sr_bar > 0 else math.inf
-    eval_scope = effective_scope_id or scope_id
-    tau = cfg.tau_cal(eval_scope)
-    T_scope = cfg.scope_T(eval_scope)
 
     # DSR with the deck-stratum denominator: N = raw registered deck trials
     # (kills included); the candidate's own stats feed V like S3/S5.
@@ -488,10 +490,12 @@ def deck_gauntlet(
         p_corr = multiplicity_corrected_p(p_perm, n_stratum, n_eff)["p_corr"]
 
     checks = {
+        "finite": finite_ok,
+        "depth": (bool(T >= T_scope) if is_h_eval else True),
         "net_sr_pos": bool(sr_ann > cfg.S6_NET_SR_MIN),
         "t_net": bool(abs(t_net) >= tau),
-        "min_trl": bool(min_trl <= T_scope),
-        "pbo": bool(pbo is not None and pbo <= cfg.S6_PBO_MAX),
+        "min_trl": bool(min_trl <= (min(T, T_scope) if is_h_eval else T_scope)),
+        "pbo": bool(pbo is not None and math.isfinite(float(pbo)) and pbo <= cfg.S6_PBO_MAX),
         "dsr_stratum": bool(d["dsr"] >= cfg.S3_DSR_MIN),
         "dsr_eff_n": bool(dsr_eff >= cfg.S3_DSR_MIN),
         "p_perm_corr": (True if p_corr is None else bool(p_corr <= cfg.S2_P_MAX)),

@@ -24,6 +24,7 @@ succeeded. With the flag OFF, `card_id` is None and nothing is written.
 
 from __future__ import annotations
 
+from data.security_type import strip_exchange_suffix
 from sift import flags
 from sift.cards import CardRegistry
 from sift.gauntlet import config as gcfg
@@ -33,17 +34,31 @@ from sift.registry import Ledger
 _HORIZON_STRIP_KEYS = frozenset({"scope", "scope_id", "holdout_bars", "s2_B"})
 
 
+def _norm_stem(symbol: str) -> str:
+    s = strip_exchange_suffix(symbol)
+    if s.endswith(".EX"):
+        s = s[:-3]
+    return s
+
+
 def _connection_identity(family: str, trial_params: dict) -> dict:
     """Build the canonical cross-horizon identity dict for a trial (v4.4 §4.2):
-    family + entity/strategy params minus horizon/sampling keys (`scope`,
-    `scope_id`, `holdout_bars`, `s2_B`). Undirected pair lists are sorted so
-    `[A, B]` and `[B, A]` produce the identical opaque `connection_key`."""
+    family + normalized stems + strategy params minus horizon/sampling keys
+    (`scope`, `scope_id`, `holdout_bars`, `s2_B`). Undirected pair lists are
+    sorted so `[A, B]` and `[B, A]` (and `.US`/`.EX`/case variants) produce the
+    identical opaque `connection_key`, while distinct strategy configs stay
+    distinct."""
     core = {
         k: v for k, v in trial_params.items()
         if k not in _HORIZON_STRIP_KEYS
     }
     if family == "pairs" and isinstance(core.get("pair"), list):
-        core["pair"] = sorted(str(x) for x in core["pair"])
+        core["pair"] = sorted(_norm_stem(str(x)) for x in core["pair"])
+    elif family == "lead_lag":
+        if core.get("leader") is not None:
+            core["leader"] = _norm_stem(str(core["leader"]))
+        if core.get("follower") is not None:
+            core["follower"] = _norm_stem(str(core["follower"]))
     core["family"] = family
     return core
 
@@ -121,6 +136,7 @@ class CardMinter:
             p_perm=s2["p_value"],
             s4_pass=s4_pass,
             s5_pass=s5_pass,
+            s3_pass=(s3["status"] == "pass"),
             sr_star=sr_star,
             n_stratum=n_stratum,
             n_eff=(float(n_eff) if n_eff is not None else None),
@@ -134,6 +150,7 @@ class CardMinter:
             history_status=h_status,
             available_horizons=avail,
             t_net=s4_detail.get("t_net"),
+            t_net_robust=s4_detail.get("t_net_robust"),
             pbo=s4_detail.get("pbo"),
             consistency_silver_ok=s4_detail.get("consistency_silver_ok"),
             consistency_platinum_ok=s4_detail.get("consistency_platinum_ok"),
