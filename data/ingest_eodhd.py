@@ -102,8 +102,26 @@ def default_window(today: date | None = None, plan: str = "free") -> tuple[str, 
     return ((today - timedelta(days=FREE_TIER_HISTORY_DAYS)).isoformat(), today.isoformat())
 
 
+def _lookup_symbol_meta(
+    symbol_metadata: dict[str, dict] | None,
+    code: str,
+    exchange: str,
+) -> dict | None:
+    if not symbol_metadata:
+        return None
+    ex = exchange.upper()
+    ex_suffix = f".{ex}"
+    bare = code[:-len(ex_suffix)] if code.upper().endswith(ex_suffix) else code
+    return (
+        symbol_metadata.get(f"{bare}.{ex}")
+        or symbol_metadata.get(code)
+        or symbol_metadata.get(bare)
+    )
+
+
 def _bars_to_frame(rows: list, symbol: str, exchange: str,
-                   splits: list | None = None) -> pd.DataFrame:
+                   splits: list | None = None,
+                   *, price_scale: float | None = None) -> pd.DataFrame:
     """Vendor rows -> canonical EOD frame (``warehouse.EOD_COLUMNS``).
 
     Dollar volume uses the split-only-adjusted price basis (``split_adjusted_close
@@ -120,7 +138,10 @@ def _bars_to_frame(rows: list, symbol: str, exchange: str,
     for c in ("open", "high", "low", "close", "adjusted_close", "volume"):
         df[c] = pd.to_numeric(df.get(c), errors="coerce")
     df["adjusted_close"] = df["adjusted_close"].fillna(df["close"])
-    _, _, dv = compute_split_adjusted_dollar_volume(df, splits=splits)
+    scale = float(price_scale) if price_scale is not None else wh.price_subunit_scale(exchange)
+    _, _, dv = compute_split_adjusted_dollar_volume(
+        df, splits=splits, price_scale=scale
+    )
     df["dollar_volume"] = dv
     df["symbol"] = symbol
     df["exchange"] = exchange
@@ -239,7 +260,9 @@ def _discover_ingested_symbols(root: str, exchange: str) -> list[str]:
 
 def ingest_ticker(client: EodhdClient, root: str, exchange: str, symbol: str,
                   from_date: str, to_date: str, force: bool = False,
-                  fetch_splits_data: bool = False) -> str:
+                  fetch_splits_data: bool = False,
+                  *, symbol_metadata: dict[str, dict] | None = None,
+                  fail_on_splits_error: bool = False) -> str:
     """Ingest EOD bars (and optionally splits) for one ticker. Returns 'fetched' | 'cached' | 'empty'.
 
     A ticker whose parquet is missing or empty is refetched (the vendor may
@@ -258,6 +281,8 @@ def ingest_ticker(client: EodhdClient, root: str, exchange: str, symbol: str,
             except CallBudgetExceeded:
                 raise
             except EodhdError as e:
+                if fail_on_splits_error:
+                    raise
                 log(f"{symbol}: splits API error: {e} (continuing)")
         return "cached"
     existing = wh.read_parquet(path)
@@ -272,6 +297,8 @@ def ingest_ticker(client: EodhdClient, root: str, exchange: str, symbol: str,
             except CallBudgetExceeded:
                 raise
             except EodhdError as e:
+                if fail_on_splits_error:
+                    raise
                 log(f"{symbol}: splits API error: {e} (continuing)")
         return "cached"
     rows = client.eod(f"{symbol}.{exchange.upper()}", from_date=from_date, to_date=to_date)
@@ -281,14 +308,26 @@ def ingest_ticker(client: EodhdClient, root: str, exchange: str, symbol: str,
         try:
             splits, _ = fetch_splits(client, root, exchange, symbol, force=force)
         except CallBudgetExceeded as e:
+            if fail_on_splits_error:
+                raise
             budget_exc = e
         except EodhdError as e:
+            if fail_on_splits_error:
+                raise
             log(f"{symbol}: splits API error: {e} (continuing without splits)")
     elif not fetch_splits_data:
         cached_splits = wh.read_json(wh.splits_json_path(root, exchange, symbol))
         if isinstance(cached_splits, list):
             splits = cached_splits
-    df = _bars_to_frame(rows, f"{symbol}.{exchange.upper()}", exchange.upper(), splits=splits)
+    sym_meta = _lookup_symbol_meta(symbol_metadata, symbol, exchange)
+    scale = wh.price_subunit_scale(exchange, sym_meta)
+    df = _bars_to_frame(
+        rows,
+        f"{symbol}.{exchange.upper()}",
+        exchange.upper(),
+        splits=splits,
+        price_scale=scale,
+    )
     if df.empty and existing is not None and not existing.empty:
         # vendor returned nothing new (e.g. non-trading day at window end):
         # keep the richer cached series instead of overwriting with empty
@@ -306,6 +345,180 @@ def ingest_ticker(client: EodhdClient, root: str, exchange: str, symbol: str,
     if budget_exc is not None:
         raise budget_exc
     return "fetched"
+
+
+def _extract_bulk_codes(rows: list, ex: str, existing_syms: set[str]) -> set[str]:
+    ex_suffix = f".{ex}"
+    codes: set[str] = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        raw_code = str(r.get("code") or r.get("Code") or "").strip()
+        if not raw_code:
+            continue
+        code = (
+            raw_code[: -len(ex_suffix)]
+            if raw_code.upper().endswith(ex_suffix)
+            else raw_code
+        )
+        safe = code.replace("/", "_").replace("\\", "_")
+        if safe in existing_syms:
+            codes.add(code)
+    return codes
+
+
+def bulk_update_exchange(
+    client: EodhdClient,
+    root: str,
+    exchange: str,
+    *,
+    bulk_date: str | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    fetch_splits_data: bool = True,
+    symbol_metadata: dict[str, dict] | None = None,
+) -> dict[str, int]:
+    """Nightly incremental warehouse refresh via EODHD's Bulk API.
+
+    Fails closed on bulk splits or bulk dividends errors (never leaves
+    unrestated pre-split or pre-dividend ``adjusted_close`` / ``dollar_volume``
+    bars). Triggers full ``ingest_ticker(..., force=True)`` history refetch for
+    every existing symbol experiencing a split OR dividend on ``bulk_date``, and
+    appends daily EOD bars for all other existing symbols.
+    """
+    ex = exchange.upper()
+    existing_syms = set(_discover_ingested_symbols(root, ex))
+    stats = {
+        "bulk_rows": 0,
+        "updated": 0,
+        "skipped_unknown": 0,
+        "splits_refreshed": 0,
+        "dividends_refreshed": 0,
+        "refetched_corporate_action": 0,
+    }
+    if not existing_syms:
+        log(f"bulk-update {ex}: no existing parquets under eod/{ex}; run full ingest first")
+        return stats
+
+    # Fail closed on corporate-action bulk endpoints BEFORE mutating any parquets.
+    split_rows = client.bulk_splits_last_day(ex, date_str=bulk_date)
+    div_rows = client.bulk_dividends_last_day(ex, date_str=bulk_date)
+    eod_rows = client.bulk_eod_last_day(ex, date_str=bulk_date)
+    stats["bulk_rows"] = len(eod_rows)
+
+    split_codes = _extract_bulk_codes(split_rows, ex, existing_syms)
+    div_codes = _extract_bulk_codes(div_rows, ex, existing_syms)
+    corp_action_codes = sorted(split_codes | div_codes)
+    corp_safes = {c.replace("/", "_").replace("\\", "_") for c in corp_action_codes}
+
+    default_from, default_to = default_window(plan=client.plan)
+    eod_dates = [
+        str(r.get("date") or "")[:10]
+        for r in eod_rows
+        if isinstance(r, dict) and len(str(r.get("date") or "")) >= 10
+    ]
+    max_eod_date = max(eod_dates) if eod_dates else None
+    effective_to = bulk_date or max_eod_date or to_date or default_to
+
+    for code in corp_action_codes:
+        path = wh.eod_parquet_path(root, ex, code)
+        existing_df = wh.read_parquet(path)
+        sym_from = from_date or default_from
+        if (
+            existing_df is not None
+            and not existing_df.empty
+            and "date" in existing_df.columns
+        ):
+            existing_min = str(pd.to_datetime(existing_df["date"]).dt.date.min())
+            if existing_min and existing_min < sym_from:
+                sym_from = existing_min
+        need_splits = (code in split_codes) or (
+            fetch_splits_data
+            and not os.path.isfile(wh.splits_json_path(root, ex, code))
+        )
+        ingest_ticker(
+            client,
+            root,
+            ex,
+            code,
+            sym_from,
+            effective_to,
+            force=True,
+            fetch_splits_data=need_splits,
+            symbol_metadata=symbol_metadata,
+            fail_on_splits_error=True,
+        )
+        stats["refetched_corporate_action"] += 1
+        if code in split_codes:
+            stats["splits_refreshed"] += 1
+        if code in div_codes:
+            stats["dividends_refreshed"] += 1
+        stats["updated"] += 1
+
+    for r in eod_rows:
+        if not isinstance(r, dict):
+            continue
+        raw_code = str(r.get("code") or r.get("Code") or "").strip()
+        if not raw_code:
+            continue
+        ex_suffix = f".{ex}"
+        code = (
+            raw_code[: -len(ex_suffix)]
+            if raw_code.upper().endswith(ex_suffix)
+            else raw_code
+        )
+        safe = code.replace("/", "_").replace("\\", "_")
+        if safe not in existing_syms:
+            stats["skipped_unknown"] += 1
+            continue
+        if safe in corp_safes:
+            continue
+        path = wh.eod_parquet_path(root, ex, code)
+        existing_df = wh.read_parquet(path)
+        splits = wh.read_json(wh.splits_json_path(root, ex, code))
+        splits_list = splits if isinstance(splits, list) else None
+        sym_meta = _lookup_symbol_meta(symbol_metadata, code, ex)
+        scale = wh.price_subunit_scale(ex, sym_meta)
+        new_row = {
+            "date": r.get("date"),
+            "open": r.get("open"),
+            "high": r.get("high"),
+            "low": r.get("low"),
+            "close": r.get("close"),
+            "adjusted_close": r.get("adjusted_close", r.get("close")),
+            "volume": r.get("volume"),
+        }
+        new_df = _bars_to_frame(
+            [new_row], f"{code}.{ex}", ex, splits=splits_list, price_scale=scale
+        )
+        if new_df.empty:
+            continue
+        if existing_df is not None and not existing_df.empty:
+            existing_df = existing_df.copy()
+            existing_df["date"] = pd.to_datetime(existing_df["date"]).dt.date
+            merged = pd.concat([existing_df, new_df], ignore_index=True)
+            merged = (
+                merged.drop_duplicates(subset=["date"], keep="last")
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+            _, _, dv = compute_split_adjusted_dollar_volume(
+                merged, splits=splits_list, price_scale=scale
+            )
+            merged["dollar_volume"] = dv
+            merged = merged[wh.EOD_COLUMNS]
+        else:
+            merged = new_df
+        wh.write_parquet_atomic(merged, path)
+        stats["updated"] += 1
+    log(
+        f"bulk-update {ex} (date={bulk_date or 'latest'}): "
+        f"updated={stats['updated']}, refetched_corp={stats['refetched_corporate_action']}, "
+        f"splits_refreshed={stats['splits_refreshed']}, "
+        f"dividends_refreshed={stats['dividends_refreshed']}, "
+        f"bulk_rows={stats['bulk_rows']}"
+    )
+    return stats
 
 
 def refresh_live(client: EodhdClient, root: str, exchange: str, symbol: str) -> str:
@@ -356,6 +569,11 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--splits-only", action="store_true",
                     help="backfill /api/splits/ for already-ingested tickers (or --tickers) "
                          "without re-fetching EOD parquets; resumable")
+    ap.add_argument("--bulk-update", action="store_true",
+                    help="nightly incremental update via EODHD Bulk EOD + Bulk Splits API "
+                         "(100 calls each; paid plan only)")
+    ap.add_argument("--bulk-date", default=None,
+                    help="optional YYYY-MM-DD trading date for --bulk-update (default: latest)")
     ap.add_argument("--exchanges-list-only", action="store_true",
                     help="fetch exchanges-list once and exit (1 call)")
     ap.add_argument("--force", action="store_true", help="ignore parquet/cache coverage, refetch")
@@ -407,6 +625,33 @@ def main(argv: list | None = None) -> int:
             return 4
 
     try:
+        if args.bulk_update:
+            from data.universe import load_symbol_metadata
+
+            sym_metadata = load_symbol_metadata(root)
+            stats = bulk_update_exchange(
+                client,
+                root,
+                args.exchange,
+                bulk_date=args.bulk_date,
+                from_date=from_date,
+                to_date=to_date,
+                fetch_splits_data=do_splits,
+                symbol_metadata=sym_metadata,
+            )
+            rec = wh.write_vintage(root, extra={
+                "built_by": "ingest_eodhd --bulk-update",
+                "plan": args.plan,
+                "exchange": args.exchange.upper(),
+                "window": [from_date, args.bulk_date or to_date],
+                "dollar_volume_basis": DOLLAR_VOLUME_BASIS,
+                "bulk_update": stats,
+                "calls_used_this_run": client.calls_this_session,
+            })
+            log(f"bulk update done: {stats} | calls used: {client.calls_made}/{client.max_calls} | "
+                f"vintage {rec['vintage'][:16]}…")
+            return 0
+
         if args.splits_only:
             symbols = list(args.tickers) if args.tickers is not None else _discover_ingested_symbols(
                 root, args.exchange

@@ -32,6 +32,7 @@ import json
 import math
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -257,6 +258,133 @@ class _WarehouseUniverse:
     mode: str  # "pit_manifest" | "pit_parquet" | "eod_fallback"
     quarantined_excluded: int
     pit_listed_count: int
+    duplicate_pairs: frozenset[tuple[str, str]] = frozenset()
+    date_bounds: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+
+_SEG_SUFFIX_RE = re.compile(r"__seg\d+$", re.IGNORECASE)
+
+
+def _parquet_base_stem(stem: str) -> str:
+    """Strip any virtual internal-gap ``__segN`` suffix to resolve the EOD parquet filename."""
+    return _SEG_SUFFIX_RE.sub("", str(stem or "").strip())
+
+
+def _canonical_pair(a: str, b: str) -> tuple[str, str]:
+    ka, kb = str(a).upper(), str(b).upper()
+    return (ka, kb) if ka <= kb else (kb, ka)
+
+
+def _read_duplicate_cluster_pairs(
+    path: Path,
+    exchange: str = "US",
+    *,
+    expected_asof: str | None = None,
+) -> frozenset[tuple[str, str]] | None:
+    """Read duplicate/copied-history clusters JSON and return canonical forbidden pairs."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if expected_asof:
+        raw_asof = payload.get("asof")
+        if raw_asof is not None and str(raw_asof).strip()[:10] != str(expected_asof)[:10]:
+            return None
+    clusters = payload.get("clusters")
+    if not isinstance(clusters, list):
+        return None
+    pairs: set[tuple[str, str]] = set()
+    for cluster in clusters:
+        if not isinstance(cluster, list):
+            continue
+        stems = sorted({
+            _symbol_stem(str(s), exchange).upper()
+            for s in cluster
+            if str(s).strip()
+        })
+        for a in range(len(stems)):
+            for b in range(a + 1, len(stems)):
+                pairs.add(_canonical_pair(stems[a], stems[b]))
+    return frozenset(pairs)
+
+
+def _read_universe_date_bounds(path: Path, exchange: str = "US") -> dict[str, tuple[str, str]]:
+    """Read optional ``(first_date, last_date)`` per-segment clip bounds from PIT parquet."""
+    bounds: dict[str, tuple[str, str]] = {}
+    with contextlib.suppress(Exception):
+        df = wh.read_parquet(str(path))
+        if (
+            df is not None
+            and not df.empty
+            and "symbol" in df.columns
+            and "first_date" in df.columns
+            and "last_date" in df.columns
+        ):
+            if "exchange" in df.columns:
+                ex_u = exchange.upper()
+                ex_col = df["exchange"].fillna("").astype(str).str.upper()
+                df = df[(ex_col == "") | (ex_col == ex_u)]
+            for raw_sym, lo, hi in zip(df["symbol"], df["first_date"], df["last_date"]):
+                if raw_sym is None or pd.isna(lo) or pd.isna(hi):
+                    continue
+                stem = _symbol_stem(str(raw_sym), exchange).upper()
+                lo_s, hi_s = str(lo).strip()[:10], str(hi).strip()[:10]
+                if stem and len(lo_s) == 10 and len(hi_s) == 10:
+                    bounds[stem] = (lo_s, hi_s)
+    return bounds
+
+
+def _deduplicated_panel_indices(
+    symbols: list[str],
+    dup_pairs: frozenset[tuple[str, str]],
+    exchange: str = "US",
+) -> list[int]:
+    """Select one representative index per duplicate cluster / segmented ticker for DSR N_eff."""
+    n = len(symbols)
+    if n < 2:
+        return list(range(n))
+    stems = [_symbol_stem(s, exchange).upper() for s in symbols]
+    bases = [_parquet_base_stem(st).upper() for st in stems]
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[max(rx, ry)] = min(rx, ry)
+
+    by_base: dict[str, list[int]] = {}
+    by_stem: dict[str, list[int]] = {}
+    for idx in range(n):
+        by_base.setdefault(bases[idx], []).append(idx)
+        by_stem.setdefault(stems[idx], []).append(idx)
+    for idxs in by_base.values():
+        for k in range(1, len(idxs)):
+            _union(idxs[0], idxs[k])
+    for sa, sb in dup_pairs:
+        idxs_a = by_stem.get(sa)
+        idxs_b = by_stem.get(sb)
+        if idxs_a and idxs_b:
+            for ia in idxs_a:
+                for ib in idxs_b:
+                    _union(ia, ib)
+
+    seen_roots: set[int] = set()
+    reps: list[int] = []
+    for idx in range(n):
+        r = _find(idx)
+        if r not in seen_roots:
+            seen_roots.add(r)
+            reps.append(idx)
+    return reps if len(reps) >= 2 else list(range(n))
 
 
 def _symbol_stem(symbol: str, exchange: str = "US") -> str:
@@ -432,12 +560,34 @@ def _resolve_warehouse_universe(
             key = stem.upper()
             if key in quarantined_upper or key in seen_sel:
                 continue
-            disk_stem = disk_by_upper.get(key)
-            if disk_stem is not None:
+            base_key = _parquet_base_stem(stem).upper()
+            if base_key in disk_by_upper:
                 seen_sel.add(key)
-                selected.append(disk_stem)
+                all_symbols.add(base_key)
+                if base_key == key:
+                    selected.append(disk_by_upper[base_key])
+                else:
+                    selected.append(stem)
         if len(selected) < 2:
             return None
+        dup_pairs: frozenset[tuple[str, str]] = frozenset()
+        dup_meta = manifest.get("duplicate_history_clusters")
+        if isinstance(dup_meta, dict):
+            dup_raw_path = dup_meta.get("path")
+            dup_count = int(dup_meta.get("clusters_count") or 0)
+            if dup_raw_path or dup_count > 0:
+                dup_file = _resolve_universe_file(
+                    root, dup_raw_path if isinstance(dup_raw_path, str) else None
+                )
+                if dup_file is None:
+                    return None
+                loaded_dup = _read_duplicate_cluster_pairs(
+                    dup_file, exchange=exchange, expected_asof=asof
+                )
+                if loaded_dup is None:
+                    return None
+                dup_pairs = loaded_dup
+        date_bounds = _read_universe_date_bounds(top_file, exchange=exchange)
         return _WarehouseUniverse(
             symbols=selected,
             all_symbols=frozenset(all_symbols),
@@ -446,6 +596,8 @@ def _resolve_warehouse_universe(
             mode="pit_manifest",
             quarantined_excluded=len(quarantined_upper),
             pit_listed_count=len(top_syms),
+            duplicate_pairs=dup_pairs,
+            date_bounds=date_bounds,
         )
 
     if require_pit_universe:
@@ -469,11 +621,15 @@ def _resolve_warehouse_universe(
             if top_syms is None:
                 return None
             all_symbols.update(top_syms)
-            selected = [
-                disk_by_upper[s.upper()]
-                for s in top_syms
-                if s.upper() not in quarantined_upper and s.upper() in disk_by_upper
-            ]
+            selected: list[str] = []
+            for s in top_syms:
+                key = s.upper()
+                if key in quarantined_upper:
+                    continue
+                bkey = _parquet_base_stem(s).upper()
+                if bkey in disk_by_upper:
+                    all_symbols.add(bkey)
+                    selected.append(disk_by_upper[bkey] if bkey == key else s)
             if len(selected) < 2:
                 return None
             return _WarehouseUniverse(
@@ -484,6 +640,7 @@ def _resolve_warehouse_universe(
                 mode="pit_parquet",
                 quarantined_excluded=len(quarantined_upper),
                 pit_listed_count=len(top_syms),
+                date_bounds=_read_universe_date_bounds(top_files[-1], exchange=exchange),
             )
 
     selected = [s for s in disk_stems if s.upper() not in quarantined_upper]
@@ -506,6 +663,7 @@ def _load_delist_preserving_panel(
     exchange: str = "US",
     *,
     asof: str | None = None,
+    date_bounds: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[np.ndarray, list[str], np.ndarray]:
     """Load adjusted_close panel retaining delisted names (trailing NaNs kept).
 
@@ -513,22 +671,34 @@ def _load_delist_preserving_panel(
     coverage: delisted stocks keep their pre-delist prices and trailing NaNs,
     and `delist_idx[j]` records the first trailing-NaN bar index (or T if the
     symbol stayed listed through the end of the panel). When `asof` is given,
-    bars with date > `asof` are truncated for point-in-time discipline.
+    bars with date > `asof` are truncated for point-in-time discipline. When
+    ``date_bounds`` carries per-segment ``(first_date, last_date)`` bounds for
+    internal-gap virtual segments, each segment is clipped to its bounds.
     """
     frames: dict[str, pd.Series] = {}
     ex_suffix = f".{exchange.upper()}"
     asof_cut = str(asof)[:10] if asof else None
+    bounds_map = {str(k).upper(): v for k, v in (date_bounds or {}).items()}
     for sym in symbols:
-        base = sym[: -len(ex_suffix)] if sym.upper().endswith(ex_suffix) else sym
+        raw_stem = sym[: -len(ex_suffix)] if sym.upper().endswith(ex_suffix) else sym
+        base = _parquet_base_stem(raw_stem)
         df = wh.read_parquet(wh.eod_parquet_path(warehouse_root, exchange, base))
         if (df is None or df.empty) and base != sym:
-            df = wh.read_parquet(wh.eod_parquet_path(warehouse_root, exchange, sym))
+            df = wh.read_parquet(
+                wh.eod_parquet_path(warehouse_root, exchange, _parquet_base_stem(sym))
+            )
         if df is None or df.empty:
             continue
         s = df.set_index("date")["adjusted_close"].astype(float)
         s = s[~s.index.duplicated(keep="last")].sort_index()
+        idx_str = s.index.astype(str).str.slice(0, 10)
         if asof_cut is not None:
-            s = s[s.index.astype(str).str.slice(0, 10) <= asof_cut]
+            s = s[idx_str <= asof_cut]
+            idx_str = s.index.astype(str).str.slice(0, 10)
+        seg_bounds = bounds_map.get(sym.upper()) or bounds_map.get(raw_stem.upper())
+        if seg_bounds is not None:
+            b_lo, b_hi = seg_bounds
+            s = s[(idx_str >= b_lo) & (idx_str <= b_hi)]
         if s.notna().sum() >= 2:
             frames[sym] = s
     if len(frames) < 2:
@@ -911,6 +1081,12 @@ class PairCatalog:
         self._wh_symbol_idx: dict[str, int] = {}
         self._wh_sectors: dict[str, str] = {}
         self._wh_all_symbols: frozenset[str] = frozenset()
+        self._wh_duplicate_pairs: frozenset[tuple[str, str]] = frozenset()
+        self._wh_blocked_edges: tuple[tuple[int, int], ...] = ()
+        self._wh_blocked_edge_set: frozenset[tuple[int, int]] = frozenset()
+        self._wh_edge_cache_syms: list[str] | None = None
+        self._wh_edge_cache_len: int = -1
+        self._wh_edge_cache_dups: frozenset[tuple[str, str]] | None = None
         self._wh_panel_corr: np.ndarray | None = None
         self._wh_demeaned_panel_corr: np.ndarray | None = None
         self._wh_market_returns: np.ndarray | None = None
@@ -927,6 +1103,93 @@ class PairCatalog:
         self._wh_quarantined_excluded: int = 0
         self._wh_pit_listed_count: int = 0
         self._load()
+
+    def _sector_for_symbol(self, sym: str) -> str:
+        sec = sector_meta.lookup_sector(self._wh_sectors, sym, exchange="US")
+        if sec == sector_meta.UNCLASSIFIED_SECTOR:
+            base = _parquet_base_stem(sym)
+            if base and base != sym:
+                sec = sector_meta.lookup_sector(self._wh_sectors, base, exchange="US")
+        return sec
+
+    def _ensure_blocked_edges(self) -> tuple[tuple[int, int], ...]:
+        syms = self._wh_symbols
+        dups = self._wh_duplicate_pairs
+        if (
+            self._wh_edge_cache_syms is syms
+            and self._wh_edge_cache_len == len(syms)
+            and self._wh_edge_cache_dups == dups
+        ):
+            return self._wh_blocked_edges
+
+        by_stem: dict[str, list[int]] = {}
+        by_base: dict[str, list[int]] = {}
+        for idx, raw_s in enumerate(syms):
+            st = _symbol_stem(raw_s, "US").upper()
+            by_stem.setdefault(st, []).append(idx)
+            by_base.setdefault(_parquet_base_stem(st).upper(), []).append(idx)
+
+        blocked_edges: set[tuple[int, int]] = set()
+        for idxs in by_base.values():
+            if len(idxs) >= 2:
+                for p in range(len(idxs)):
+                    for q in range(p + 1, len(idxs)):
+                        u, v = idxs[p], idxs[q]
+                        blocked_edges.add((u, v) if u < v else (v, u))
+        for ka, kb in dups:
+            ia_list = by_stem.get(ka)
+            ib_list = by_stem.get(kb)
+            if not (ia_list and ib_list):
+                continue
+            for u in ia_list:
+                for v in ib_list:
+                    if u != v:
+                        blocked_edges.add((u, v) if u < v else (v, u))
+
+        self._wh_blocked_edges = tuple(sorted(blocked_edges))
+        self._wh_blocked_edge_set = frozenset(self._wh_blocked_edges)
+        self._wh_edge_cache_syms = syms
+        self._wh_edge_cache_len = len(syms)
+        self._wh_edge_cache_dups = dups
+        return self._wh_blocked_edges
+
+    def _is_duplicate_indices(self, idx_a: int, idx_b: int) -> bool:
+        edges = self._ensure_blocked_edges()
+        if not edges:
+            return False
+        key = (idx_a, idx_b) if idx_a <= idx_b else (idx_b, idx_a)
+        return key in self._wh_blocked_edge_set
+
+    def _blocked_pairs_in_pools(
+        self,
+        pool_a: list[int],
+        pool_b: list[int],
+        *,
+        directed: bool,
+        same_pool: bool,
+        set_a: set[int] | None = None,
+        set_b: set[int] | None = None,
+    ) -> int:
+        """Exact count of blocked duplicate/same-base pairs in ``O(|blocked_edges|)``."""
+        edges = self._ensure_blocked_edges()
+        if not edges:
+            return 0
+        sa = set_a if set_a is not None else set(pool_a)
+        if same_pool:
+            matched = sum(1 for u, v in edges if u in sa and v in sa)
+            return (2 * matched) if directed else matched
+        sb = set_b if set_b is not None else set(pool_b)
+        count = 0
+        for u, v in edges:
+            if directed:
+                if u in sa and v in sb:
+                    count += 1
+                if v in sa and u in sb:
+                    count += 1
+            else:
+                if (u in sa and v in sb) or (v in sa and u in sb):
+                    count += 1
+        return count
 
     @property
     def has_warehouse(self) -> bool:
@@ -1005,7 +1268,7 @@ class PairCatalog:
         counts: dict[str, int] = {}
         for idx in elig_idx:
             sym = self._wh_symbols[idx]
-            sec = sector_meta.lookup_sector(self._wh_sectors, sym, exchange="US")
+            sec = self._sector_for_symbol(sym)
             if sec in sector_meta.SECTOR_BUCKETS:
                 counts[sec] = counts.get(sec, 0) + 1
         for bucket in sector_meta.SECTOR_BUCKETS:
@@ -1049,8 +1312,13 @@ class PairCatalog:
         if resolved is None:
             return False
         self._wh_all_symbols = resolved.all_symbols
+        self._wh_duplicate_pairs = resolved.duplicate_pairs
         prices, kept, delist_idx = _load_delist_preserving_panel(
-            str(root), resolved.symbols, exchange="US", asof=resolved.asof
+            str(root),
+            resolved.symbols,
+            exchange="US",
+            asof=resolved.asof,
+            date_bounds=resolved.date_bounds,
         )
         if prices.shape[1] < 2 or prices.shape[0] < cfg.BARS_PER_YEAR:
             return False
@@ -1087,7 +1355,7 @@ class PairCatalog:
         # (soundness #10: panel_corr NEVER peeks into the frozen holdout).
         # Per docs/mining-modes-policy.md §2, NO silent top-|corr| shortlist is
         # generated for user-facing mining; panel_corr is used ONLY for A.3
-        # effective independent trials estimation.
+        # effective independent trials estimation and excludes duplicate clones.
         if prices.shape[0] >= cfg.BARS_PER_YEAR + HOLDOUT_BARS:
             self._wh_holdout_start = prices.shape[0] - HOLDOUT_BARS
             screen_prices = prices[: self._wh_holdout_start]
@@ -1100,14 +1368,22 @@ class PairCatalog:
         with np.errstate(divide="ignore", invalid="ignore"):
             log_p = np.where(screen_prices > 0.0, np.log(screen_prices), np.nan)
         rets = np.diff(log_p, axis=0)
-        corr = _pairwise_corr_matrix(rets)
+        rep_idx = _deduplicated_panel_indices(
+            kept, resolved.duplicate_pairs, exchange="US"
+        )
+        corr = _pairwise_corr_matrix(rets[:, rep_idx])
         self._wh_panel_corr = corr
         # Demeaned panel correlation matrix for lead_lag A.3 n_eff (spec §3 S3)
         demeaned_rets = rets - screen_mkt[:, None]
-        self._wh_demeaned_panel_corr = _pairwise_corr_matrix(demeaned_rets)
-        n_sym = corr.shape[0]
-        self._wh_m_screened = max(n_sym * (n_sym - 1) // 2, 1)
-        self._wh_m_screened_directed = max(n_sym * (n_sym - 1), 1)
+        self._wh_demeaned_panel_corr = _pairwise_corr_matrix(demeaned_rets[:, rep_idx])
+        n_sym = len(kept)
+        blocked_unordered = self._blocked_pairs_in_pools(
+            list(range(n_sym)), list(range(n_sym)), directed=False, same_pool=True
+        )
+        self._wh_m_screened = max(n_sym * (n_sym - 1) // 2 - blocked_unordered, 1)
+        self._wh_m_screened_directed = max(
+            n_sym * (n_sym - 1) - 2 * blocked_unordered, 1
+        )
         return True
 
     def _register_synthetic_presets(self) -> None:
@@ -1231,8 +1507,7 @@ class PairCatalog:
         return [
             idx
             for idx in elig
-            if sector_meta.lookup_sector(self._wh_sectors, self._wh_symbols[idx], exchange="US")
-            == sub
+            if self._sector_for_symbol(self._wh_symbols[idx]) == sub
         ]
 
     def _parse_slot(self, slot: Any) -> tuple[str, str]:
@@ -1242,7 +1517,7 @@ class PairCatalog:
         if kind == "symbol":
             raw = str(slot.get("value", "")).strip()
             stem = _symbol_stem(raw, exchange="US").upper()
-            if not stem or len(stem) > 12 or not all(
+            if not stem or len(stem) > 24 or not all(
                 c.isalnum() or c in "._-" for c in stem
             ):
                 raise MiningError("Invalid symbol format in slot.", 400)
@@ -1309,6 +1584,11 @@ class PairCatalog:
             ia, ib = self._wh_symbol_idx[va], self._wh_symbol_idx[vb]
             if ia == ib:
                 raise MiningError("Both slots must select two distinct symbols.", 400)
+            if self._is_duplicate_indices(ia, ib):
+                raise MiningError(
+                    "Selected pair shares copied/duplicate historical return series and cannot be paired.",
+                    400,
+                )
             if directed:
                 i, j = ia, ib
             else:
@@ -1333,11 +1613,11 @@ class PairCatalog:
             pool = [
                 idx
                 for idx in self._call_pool_for_subspace(subspace, scope_id)
-                if idx != a_idx
+                if idx != a_idx and not self._is_duplicate_indices(a_idx, idx)
             ]
             if not pool:
                 raise MiningError(
-                    "Selected subspace has no eligible partner distinct from the anchor.",
+                    "Selected subspace has no eligible non-duplicate partner distinct from the anchor.",
                     400,
                 )
             p_idx = pool[int(rng.integers(0, len(pool)))]
@@ -1354,9 +1634,7 @@ class PairCatalog:
                 f"anchor:v1:{sector_meta.normalize_symbol_stem(anchor_sym)}".encode("utf-8"),
                 hashlib.sha256,
             ).hexdigest()[:32]
-            anchor_sec = sector_meta.lookup_sector(
-                self._wh_sectors, anchor_sym, exchange="US"
-            )
+            anchor_sec = self._sector_for_symbol(anchor_sym)
             res = _SlotResolution(
                 mining_mode="anchored",
                 subspace_filter=subspace,
@@ -1374,19 +1652,48 @@ class PairCatalog:
                         "Selected subspace needs at least two eligible symbols.",
                         400,
                     )
-                subspace_size = (
+                raw_total = (
                     len(pool_a) * (len(pool_a) - 1)
                     if directed
                     else len(pool_a) * (len(pool_a) - 1) // 2
                 )
-                drawn = rng.choice(pool_a, size=2, replace=False)
-                u, v = int(drawn[0]), int(drawn[1])
+                blocked = self._blocked_pairs_in_pools(
+                    pool_a, pool_a, directed=directed, same_pool=True
+                )
+                subspace_size = raw_total - blocked
+                if subspace_size <= 0:
+                    raise MiningError(
+                        "Selected subspace has no non-duplicate eligible pairs.",
+                        400,
+                    )
+                u = v = -1
+                for _ in range(128):
+                    drawn = rng.choice(pool_a, size=2, replace=False)
+                    du, dv_idx = int(drawn[0]), int(drawn[1])
+                    if not self._is_duplicate_indices(du, dv_idx):
+                        u, v = du, dv_idx
+                        break
+                if u < 0:
+                    if directed:
+                        valid_pairs = [
+                            (a_i, b_i)
+                            for a_i in pool_a
+                            for b_i in pool_a
+                            if a_i != b_i and not self._is_duplicate_indices(a_i, b_i)
+                        ]
+                    else:
+                        s_pool = sorted(pool_a)
+                        valid_pairs = [
+                            (s_pool[p], s_pool[q])
+                            for p in range(len(s_pool))
+                            for q in range(p + 1, len(s_pool))
+                            if not self._is_duplicate_indices(s_pool[p], s_pool[q])
+                        ]
+                    u, v = valid_pairs[int(rng.integers(0, len(valid_pairs)))]
                 sub_filter = va
             else:
                 # Partition into disjoint C = A & B, A' = A \ B, B' = B \ A
-                # and sample uniformly in O(1) over distinct pairs (ordered
-                # for directed families, unordered otherwise) without 2x
-                # overlap bias or O(N*K) pair-list materialization.
+                # and sample uniformly in O(1) over non-duplicate distinct pairs.
                 set_a = set(pool_a)
                 set_b = set(pool_b)
                 common = sorted(set_a & set_b)
@@ -1397,33 +1704,65 @@ class PairCatalog:
                 n_ac = a * c
                 n_cb = c * b
                 n_ab = a * b
-                total = n_cc + n_ac + n_cb + n_ab
-                if total == 0:
+                raw_total = n_cc + n_ac + n_cb + n_ab
+                blocked = self._blocked_pairs_in_pools(
+                    pool_a, pool_b, directed=directed, same_pool=False, set_a=set_a, set_b=set_b
+                )
+                subspace_size = raw_total - blocked
+                if raw_total == 0 or subspace_size <= 0:
                     raise MiningError(
-                        "Selected subspaces contain no distinct eligible pairs.",
+                        "Selected subspaces contain no non-duplicate eligible pairs.",
                         400,
                     )
-                k = int(rng.integers(0, total))
-                if k < n_cc:
-                    if directed:
-                        p_idx = k // (c - 1)
-                        q_raw = k % (c - 1)
-                        q_idx = q_raw if q_raw < p_idx else q_raw + 1
-                        u, v = common[p_idx], common[q_idx]
-                    else:
+
+                def _draw_partition() -> tuple[int, int]:
+                    k = int(rng.integers(0, raw_total))
+                    if k < n_cc:
+                        if directed:
+                            p_idx = k // (c - 1)
+                            q_raw = k % (c - 1)
+                            q_idx = q_raw if q_raw < p_idx else q_raw + 1
+                            return common[p_idx], common[q_idx]
                         q = int((1 + math.isqrt(1 + 8 * k)) // 2)
                         p = k - q * (q - 1) // 2
-                        u, v = common[p], common[q]
-                elif k < n_cc + n_ac:
-                    idx = k - n_cc
-                    u, v = only_a[idx // c], common[idx % c]
-                elif k < n_cc + n_ac + n_cb:
-                    idx = k - n_cc - n_ac
-                    u, v = common[idx // b], only_b[idx % b]
-                else:
+                        return common[p], common[q]
+                    if k < n_cc + n_ac:
+                        idx = k - n_cc
+                        return only_a[idx // c], common[idx % c]
+                    if k < n_cc + n_ac + n_cb:
+                        idx = k - n_cc - n_ac
+                        return common[idx // b], only_b[idx % b]
                     idx = k - n_cc - n_ac - n_cb
-                    u, v = only_a[idx // b], only_b[idx % b]
-                subspace_size = total
+                    return only_a[idx // b], only_b[idx % b]
+
+                u = v = -1
+                for _ in range(128):
+                    du, dv_idx = _draw_partition()
+                    if not self._is_duplicate_indices(du, dv_idx):
+                        u, v = du, dv_idx
+                        break
+                if u < 0:
+                    if directed:
+                        valid_pairs = [
+                            (a_i, b_i)
+                            for a_i in sorted(set_a)
+                            for b_i in sorted(set_b)
+                            if a_i != b_i and not self._is_duplicate_indices(a_i, b_i)
+                        ]
+                    else:
+                        seen_e: set[tuple[int, int]] = set()
+                        valid_pairs = []
+                        for a_i in sorted(set_a):
+                            for b_i in sorted(set_b):
+                                if a_i == b_i:
+                                    continue
+                                edge = (a_i, b_i) if a_i < b_i else (b_i, a_i)
+                                if edge not in seen_e and not self._is_duplicate_indices(
+                                    edge[0], edge[1]
+                                ):
+                                    seen_e.add(edge)
+                                    valid_pairs.append(edge)
+                    u, v = valid_pairs[int(rng.integers(0, len(valid_pairs)))]
                 sub_filter = f"{va}_x_{vb}"
             if directed:
                 i, j = u, v

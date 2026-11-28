@@ -77,6 +77,17 @@ _NON_COMMON_NAME_RES = (
     re.compile(r"\betf\b", re.IGNORECASE),
 )
 
+# Per-feed unmapped / noisy OTC exchange tiers. On US, EODHD dumps Eurex futures &
+# foreign tickers into Exchange == "US" (always excluded) and noisy OTC shells into
+# PINK/OTCGREY/OTCCE/OTCBB (excluded for active symbols by default while retaining
+# delisted bankrupt majors from *-delisted.json and OTCMKTS/OTCQX/OTCQB).
+UNMAPPED_EXCHANGES_BY_FEED: dict[str, frozenset[str]] = {
+    "US": frozenset({"US"}),
+}
+NOISY_OTC_EXCHANGES_BY_FEED: dict[str, frozenset[str]] = {
+    "US": frozenset({"PINK", "OTCGREY", "OTCCE", "OTCBB"}),
+}
+
 
 def strip_exchange_suffix(symbol: str, exchange: str | None = None) -> str:
     """Strip only a trailing EODHD exchange suffix (e.g. ``.US``, ``.LSE``).
@@ -132,13 +143,18 @@ def is_common_stock_metadata(
     name: str | None = None,
     exchange: str | None = None,
     sec_type: str | None = None,
+    feed_exchange: str = "US",
+    include_otc: bool = False,
+    is_delisted: bool = False,
 ) -> bool:
     """Metadata-aware common-stock filter using EODHD symbol-list fields.
 
-    Drops non-common ticker patterns plus EODHD's unmapped ``Exchange == "US"``
-    catch-all bucket (where Eurex futures, foreign LSE/TSX/PSE/MOEX tickers,
-    ETFs, and when-issued symbols land) and explicit non-equity name markers.
-    When metadata fields are ``None`` (e.g. synthetic fixtures without meta/),
+    Drops non-common ticker patterns, EODHD's unmapped ``Exchange == "US"``
+    catch-all bucket, noisy OTC tiers (``PINK``, ``OTCGREY``, ``OTCCE``,
+    ``OTCBB`` on active symbols unless ``include_otc=True``), and explicit
+    non-equity name markers. Keeps delisted ``delisted=1`` issues (preserving
+    bankrupt NYSE/NASDAQ majors) and ``OTCMKTS`` / ``OTCQX`` / ``OTCQB``.
+    When metadata fields are ``None`` (e.g. synthetic fixtures without ``meta/``),
     behaves identically to :func:`is_common_stock_symbol`.
     """
     if not is_common_stock_symbol(symbol):
@@ -149,7 +165,14 @@ def is_common_stock_metadata(
             return False
     if exchange is not None:
         ex = str(exchange).strip().upper()
-        if ex == "US":
+        feed = str(feed_exchange or "US").strip().upper()
+        if ex in UNMAPPED_EXCHANGES_BY_FEED.get(feed, frozenset()):
+            return False
+        if (
+            not include_otc
+            and not is_delisted
+            and ex in NOISY_OTC_EXCHANGES_BY_FEED.get(feed, frozenset())
+        ):
             return False
     if name is not None:
         raw_name = str(name).strip()
