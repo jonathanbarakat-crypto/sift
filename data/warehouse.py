@@ -85,21 +85,28 @@ def live_parquet_path(root: str, symbol: str) -> str:
     return os.path.join(root, "live", f"{safe}.parquet")
 
 
+def sectors_parquet_path(root: str, exchange: str = "US") -> str:
+    return os.path.join(root, "meta", "sectors", f"{exchange.upper()}.parquet")
+
+
 def warehouse_vintage_hash(root: str) -> str:
     """sha256 over (relpath, sha256(bytes)) of every data file under root.
 
     Deterministic: files are processed in sorted relpath order. The call
-    accounting under ``state/`` and the vintage files themselves are
-    excluded — they are not market data.
+    accounting under ``state/``, sector metadata under ``meta/sectors/``
+    (which carries build timestamps unrelated to market bars/splits), and the
+    vintage files themselves are excluded.
     """
     h = hashlib.sha256()
     if not os.path.isdir(root):
         return h.hexdigest()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
-        rel_dir = os.path.relpath(dirpath, root)
-        top = rel_dir.split(os.sep)[0]
-        if top in _EXCLUDED_TOP and rel_dir != ".":
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        top = rel_dir.split("/")[0]
+        if (top in _EXCLUDED_TOP and rel_dir != ".") or (
+            rel_dir == "meta/sectors" or rel_dir.startswith("meta/sectors/")
+        ):
             dirnames[:] = []
             continue
         for name in sorted(filenames):
@@ -109,6 +116,8 @@ def warehouse_vintage_hash(root: str) -> str:
                 continue
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel.startswith("meta/sectors/"):
+                continue
             with open(full, "rb") as f:
                 digest = hashlib.sha256(f.read()).digest()
             h.update(rel.encode("utf-8") + b"\0" + digest + b"\n")
@@ -120,7 +129,7 @@ def write_vintage(root: str, extra: dict | None = None) -> dict:
     record = {
         "vintage": warehouse_vintage_hash(root),
         "algorithm": "sha256 over sorted (relpath, sha256(file)) of warehouse data files",
-        "excluded": ["state/", VINTAGE_FILE, VINTAGE_JSON],
+        "excluded": ["state/", "meta/sectors/", VINTAGE_FILE, VINTAGE_JSON],
         **(extra or {}),
     }
     write_json_atomic(record, os.path.join(root, VINTAGE_JSON))
