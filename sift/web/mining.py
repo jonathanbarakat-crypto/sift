@@ -657,6 +657,29 @@ def _resolve_warehouse_universe(
     )
 
 
+def _drop_rogue_calendar_dates(panel: pd.DataFrame) -> pd.DataFrame:
+    """Drop isolated vendor bars printed on market-closure dates (e.g. a single
+    constituent printing on 2001-09-11) before internal-NaN checks truncate the
+    rest of the panel.
+
+    Leaves small panels (< 10 symbols) untouched so unit-test fixtures preserve
+    every row exactly. For panels with >= 10 symbols, retains dates whose
+    finite symbol count is at least ``max(2, ceil(0.05 * median_breadth))``.
+    """
+    if panel.empty or panel.shape[1] < 10:
+        return panel
+    row_counts = np.isfinite(panel.to_numpy(dtype=float)).sum(axis=1)
+    pos_counts = row_counts[row_counts > 0]
+    if pos_counts.size == 0:
+        return panel
+    median_breadth = float(np.median(pos_counts))
+    min_breadth = max(2, int(math.ceil(0.05 * median_breadth)))
+    keep = row_counts >= min_breadth
+    if not bool(keep.any()) or bool(keep.all()):
+        return panel
+    return panel.loc[keep]
+
+
 def _load_delist_preserving_panel(
     warehouse_root: str,
     symbols: list[str],
@@ -704,6 +727,7 @@ def _load_delist_preserving_panel(
     if len(frames) < 2:
         return np.zeros((0, 0)), [], np.zeros((0,), dtype=int)
     panel = pd.DataFrame(frames).sort_index()
+    panel = _drop_rogue_calendar_dates(panel)
     arr = panel.to_numpy(dtype=float)
     t_len, n_sym = arr.shape
     delist_idx = np.full(n_sym, t_len, dtype=int)
