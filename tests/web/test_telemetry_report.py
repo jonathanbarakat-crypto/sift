@@ -161,3 +161,133 @@ def test_beta_cli_invite_report_and_export(tmp_path: Path, capsys):
     lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert len(lines) == 2
     assert all(ev["event_type"] == "beta_invited" for ev in lines)
+
+
+def test_g1_b_through_e_metrics_cli_and_bridge(tmp_path: Path, capsys):
+    from sift.cards.metrics import (
+        AnchoredHitRate,
+        GhostRatio,
+        Metrics,
+        RetentionSplit,
+        ShareGrantRetention,
+        VaultTurnover,
+        from_telemetry_report,
+    )
+
+    data_dir = tmp_path / "data"
+    tel_db = data_dir / "telemetry.db"
+    t0 = 1_800_000_000.0
+    with TelemetryStore(tel_db) as store:
+        u1, u2, u3 = "u-00000001", "u-00000002", "u-00000003"
+        for u in (u1, u2, u3):
+            store.record("account_created", {"beta": True}, user_id=u, now=t0)
+
+        # D30 activity: u1 (sharer) active, u2 (non-sharer) active, u3 (non-sharer) inactive
+        store.record("share_grant", {"card_id": "card-reg1", "slots": 1}, user_id=u1, now=t0 + 5 * DAY_S)
+        store.record(
+            "trial_registered",
+            {"trial_id": "trial-a1", "family": "pairs", "scope_id": "horizon_5y_top1k", "mining_mode": "anchored"},
+            user_id=u1,
+            now=t0 + 10 * DAY_S,
+        )
+        store.record("trial_verdict", {"trial_id": "trial-a1", "verdict": "survivor"}, user_id=u1, now=t0 + 10 * DAY_S)
+        store.record(
+            "trial_registered",
+            {"trial_id": "trial-u1", "family": "pairs", "scope_id": "horizon_5y_top1k", "mining_mode": "uniform_random"},
+            user_id=u2,
+            now=t0 + 11 * DAY_S,
+        )
+        store.record("trial_verdict", {"trial_id": "trial-u1", "verdict": "killed"}, user_id=u2, now=t0 + 11 * DAY_S)
+        store.record(
+            "trial_registered",
+            {"trial_id": "trial-u2", "family": "pairs", "scope_id": "horizon_5y_top1k", "mining_mode": "direct"},
+            user_id=u2,
+            now=t0 + 12 * DAY_S,
+        )
+        store.record("trial_verdict", {"trial_id": "trial-u2", "verdict": "killed"}, user_id=u2, now=t0 + 12 * DAY_S)
+        # Lead-lag anchored only -> insufficient_data
+        store.record(
+            "trial_registered",
+            {"trial_id": "trial-ll1", "family": "lead_lag", "scope_id": "horizon_5y_top1k", "mining_mode": "anchored"},
+            user_id=u1,
+            now=t0 + 13 * DAY_S,
+        )
+        store.record("trial_verdict", {"trial_id": "trial-ll1", "verdict": "killed"}, user_id=u1, now=t0 + 13 * DAY_S)
+
+        # Cards: 3 regular + 1 ghost = 4 total (with duplicate card_id ignored in G1-b)
+        store.record("card_minted", {"card_id": "card-reg1", "kind": "regular"}, user_id=u1, now=t0 + 14 * DAY_S)
+        store.record("card_minted", {"card_id": "card-reg2", "kind": "regular"}, user_id=u1, now=t0 + 14 * DAY_S)
+        store.record("card_minted", {"card_id": "card-reg3", "kind": "regular"}, user_id=u2, now=t0 + 14 * DAY_S)
+        store.record("card_minted", {"card_id": "card-gh1", "kind": "ghost"}, user_id=u2, now=t0 + 15 * DAY_S)
+        store.record("card_discarded", {"card_id": "card-reg2", "pooled": True, "ghosts_shifted": 1}, user_id=u1, now=t0 + 16 * DAY_S)
+        store.record("card_discarded", {"card_id": "card-reg3", "pooled": False, "ghosts_shifted": 0}, user_id=u2, now=t0 + 17 * DAY_S)
+        store.record("ghost_promoted", {"card_id": "card-reg2", "ghosts_shifted": 1}, user_id=u1, now=t0 + 16 * DAY_S)
+
+        rep = gate1_report(store, now=t0 + 35 * DAY_S)
+
+    sec = rep["secondary"]
+    # G1-b ghost ratio
+    assert sec["g1_b_ghost_ratio"] == {
+        "regular_cards": 3,
+        "ghost_cards": 1,
+        "total_cards": 4,
+        "ghost_ratio": 0.25,
+        "ghosts_promoted": 1,
+    }
+    # G1-c anchored vs unanchored (no p-values)
+    g1c = {(r["family"], r["scope_id"]): r for r in sec["g1_c_anchored_vs_unanchored"]}
+    assert g1c[("pairs", "horizon_5y_top1k")] == {
+        "family": "pairs",
+        "scope_id": "horizon_5y_top1k",
+        "anchored_trials": 1,
+        "anchored_survivors": 1,
+        "unanchored_trials": 2,
+        "unanchored_survivors": 0,
+        "directional_read": "anchored_ge_unanchored",
+    }
+    assert g1c[("lead_lag", "horizon_5y_top1k")]["directional_read"] == "insufficient_data"
+    assert "p_value" not in json.dumps(sec["g1_c_anchored_vs_unanchored"])
+
+    # G1-d share-grant D30 counts-only split
+    g1d = sec["g1_d_share_grant_d30_counts_only"]
+    assert g1d["sharers"] == {"matured_n": 1, "active_k": 1, "band": "majority_retained"}
+    assert g1d["non_sharers"] == {"matured_n": 2, "active_k": 1, "band": "majority_retained"}
+    assert "no p-values" in g1d["note"]
+
+    # G1-e vault turnover: u1 has 2-1=1 net card, u2 has 2-1=1 net card
+    assert sec["g1_e_vault_turnover"] == {
+        "cards_minted": 4,
+        "cards_discarded": 2,
+        "discards_to_pool": 1,
+        "discards_to_archive": 1,
+        "discard_per_mint_ratio": 0.5,
+        "cards_per_user_min": 1,
+        "cards_per_user_median": 1.0,
+        "cards_per_user_max": 1,
+    }
+
+    # beta_cli report formatting includes G1-b..G1-e
+    assert beta_cli.main(["report", "--data-dir", str(data_dir)]) == 0
+    txt = capsys.readouterr().out
+    assert "G1-b ghost ratio:" in txt
+    assert "G1-c anchored vs unanchored" in txt
+    assert "G1-d D30 share-grant split" in txt
+    assert "G1-e vault turnover:" in txt
+
+    # Metrics.from_telemetry_report bridge
+    bridged = Metrics.from_telemetry_report(rep)
+    assert bridged == from_telemetry_report(rep)
+    assert all(isinstance(x, RetentionSplit) for x in bridged["d90_retention_split"])
+    assert bridged["ghost_ratio"] == GhostRatio(total_cards=4, active_ghosts=1, ghost_ratio=0.25)
+    assert isinstance(bridged["anchored_vs_unanchored"][0]["metrics"], AnchoredHitRate)
+    assert bridged["share_grant_d30_retention"] == ShareGrantRetention(
+        granted_users=1,
+        granted_active_d30=1,
+        granted_rate_d30=1.0,
+        non_granted_users=2,
+        non_granted_active_d30=1,
+        non_granted_rate_d30=0.5,
+    )
+    assert bridged["vault_turnover"] == VaultTurnover(
+        window_days=0, active_vault_cards=4, discards=2, discards_per_card=0.5
+    )

@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import statistics
 import time
 from pathlib import Path
 from typing import Any, Self
@@ -345,6 +346,173 @@ def gate1_report(
     holders_active_d90 = holders_d90 & active_sets[90]
     non_holders_active_d90 = non_holders_d90 & active_sets[90]
 
+    # G1-b ghost ratio (deduplicated by card_id when present; missing kind -> regular)
+    regular_cards = 0
+    ghost_cards = 0
+    seen_cards: set[str] = set()
+    minted_by_user: dict[str, int] = {}
+    for r in store.con.execute(
+        "SELECT user_id, payload_json FROM telemetry_event"
+        " WHERE event_type='card_minted' ORDER BY event_id ASC"
+    ).fetchall():
+        p = json.loads(r["payload_json"])
+        cid = p.get("card_id")
+        if cid is not None:
+            cid_s = str(cid)
+            if cid_s in seen_cards:
+                continue
+            seen_cards.add(cid_s)
+        if p.get("kind") == "ghost":
+            ghost_cards += 1
+        else:
+            regular_cards += 1
+        if r["user_id"] is not None:
+            uid = str(r["user_id"])
+            minted_by_user[uid] = minted_by_user.get(uid, 0) + 1
+    total_cards_g1b = regular_cards + ghost_cards
+    g1_b_ghost_ratio = {
+        "regular_cards": regular_cards,
+        "ghost_cards": ghost_cards,
+        "total_cards": total_cards_g1b,
+        "ghost_ratio": (
+            round(ghost_cards / total_cards_g1b, 4) if total_cards_g1b > 0 else 0.0
+        ),
+        "ghosts_promoted": ghosts_promoted,
+    }
+
+    # G1-c anchored vs unanchored hit rate per (family, scope_id) — NO p-values
+    trial_meta: dict[str, tuple[str, str, str]] = {}
+    for r in store.con.execute(
+        "SELECT payload_json FROM telemetry_event"
+        " WHERE event_type='trial_registered' ORDER BY event_id ASC"
+    ).fetchall():
+        p = json.loads(r["payload_json"])
+        tid = p.get("trial_id")
+        if not tid:
+            continue
+        tid_s = str(tid)
+        if tid_s in trial_meta:
+            continue
+        mm = str(p.get("mining_mode") or "")
+        if mm == "anchored":
+            bucket = "anchored"
+        elif mm in ("uniform_random", "direct"):
+            bucket = "unanchored"
+        else:
+            continue
+        fam = str(p.get("family") or "pairs")
+        scope = str(p.get("scope_id") or "unknown")
+        trial_meta[tid_s] = (fam, scope, bucket)
+
+    verdict_by_trial: dict[str, str] = {}
+    for r in store.con.execute(
+        "SELECT payload_json FROM telemetry_event"
+        " WHERE event_type='trial_verdict' ORDER BY event_id ASC"
+    ).fetchall():
+        p = json.loads(r["payload_json"])
+        tid = p.get("trial_id")
+        if tid:
+            verdict_by_trial[str(tid)] = str(p.get("verdict") or "")
+
+    strata_counts: dict[tuple[str, str], dict[str, int]] = {}
+    for tid_s, (fam, scope, bucket) in trial_meta.items():
+        slot = strata_counts.setdefault(
+            (fam, scope),
+            {
+                "anchored_trials": 0,
+                "anchored_survivors": 0,
+                "unanchored_trials": 0,
+                "unanchored_survivors": 0,
+            },
+        )
+        is_surv = verdict_by_trial.get(tid_s) == "survivor"
+        if bucket == "anchored":
+            slot["anchored_trials"] += 1
+            if is_surv:
+                slot["anchored_survivors"] += 1
+        else:
+            slot["unanchored_trials"] += 1
+            if is_surv:
+                slot["unanchored_survivors"] += 1
+
+    g1_c_anchored_vs_unanchored: list[dict[str, Any]] = []
+    for (fam, scope), sc in sorted(strata_counts.items()):
+        an = sc["anchored_trials"]
+        un = sc["unanchored_trials"]
+        if an == 0 or un == 0:
+            directional = "insufficient_data"
+        elif (sc["anchored_survivors"] / an) >= (sc["unanchored_survivors"] / un):
+            directional = "anchored_ge_unanchored"
+        else:
+            directional = "anchored_lt_unanchored"
+        g1_c_anchored_vs_unanchored.append({
+            "family": fam,
+            "scope_id": scope,
+            "anchored_trials": an,
+            "anchored_survivors": sc["anchored_survivors"],
+            "unanchored_trials": un,
+            "unanchored_survivors": sc["unanchored_survivors"],
+            "directional_read": directional,
+        })
+
+    # G1-d share-grant D30 retention split: counts + qualitative only (NO p-values)
+    share_grant_users = {
+        str(r["user_id"])
+        for r in store.con.execute(
+            "SELECT DISTINCT user_id FROM telemetry_event"
+            " WHERE event_type='share_grant' AND user_id IS NOT NULL"
+        ).fetchall()
+        if str(r["user_id"]) in cohort
+    }
+    matured_d30 = {uid for uid, d0 in cohort.items() if (d0 + 30 * DAY_S) <= as_of}
+    sharers_d30 = matured_d30 & share_grant_users
+    non_sharers_d30 = matured_d30 - share_grant_users
+    sharers_active_d30 = sharers_d30 & active_sets[30]
+    non_sharers_active_d30 = non_sharers_d30 & active_sets[30]
+
+    # G1-e vault turnover (net active cards per minting user: minted - discarded)
+    discards_to_pool = 0
+    discards_to_archive = 0
+    discarded_by_user: dict[str, int] = {}
+    for r in store.con.execute(
+        "SELECT user_id, payload_json FROM telemetry_event"
+        " WHERE event_type='card_discarded' ORDER BY event_id ASC"
+    ).fetchall():
+        p = json.loads(r["payload_json"])
+        if p.get("pooled"):
+            discards_to_pool += 1
+        else:
+            discards_to_archive += 1
+        if r["user_id"] is not None:
+            uid = str(r["user_id"])
+            discarded_by_user[uid] = discarded_by_user.get(uid, 0) + 1
+
+    per_user_counts = [
+        max(0, minted_n - discarded_by_user.get(uid, 0))
+        for uid, minted_n in minted_by_user.items()
+    ]
+    if per_user_counts:
+        cpu_min = int(min(per_user_counts))
+        cpu_median = round(float(statistics.median(per_user_counts)), 4)
+        cpu_max = int(max(per_user_counts))
+    else:
+        cpu_min = 0
+        cpu_median = 0.0
+        cpu_max = 0
+
+    g1_e_vault_turnover = {
+        "cards_minted": cards_minted,
+        "cards_discarded": cards_discarded,
+        "discards_to_pool": discards_to_pool,
+        "discards_to_archive": discards_to_archive,
+        "discard_per_mint_ratio": (
+            round(cards_discarded / cards_minted, 4) if cards_minted > 0 else 0.0
+        ),
+        "cards_per_user_min": cpu_min,
+        "cards_per_user_median": cpu_median,
+        "cards_per_user_max": cpu_max,
+    }
+
     report = {
         "as_of_ts": as_of,
         "cohort_n": len(cohort),
@@ -381,6 +549,26 @@ def gate1_report(
                 },
                 "note": "Counts and qualitative bands only — no p-values at small n.",
             },
+            "g1_b_ghost_ratio": g1_b_ghost_ratio,
+            "g1_c_anchored_vs_unanchored": g1_c_anchored_vs_unanchored,
+            "g1_d_share_grant_d30_counts_only": {
+                "sharers": {
+                    "matured_n": len(sharers_d30),
+                    "active_k": len(sharers_active_d30),
+                    "band": qualitative_band(
+                        len(sharers_active_d30), len(sharers_d30)
+                    ),
+                },
+                "non_sharers": {
+                    "matured_n": len(non_sharers_d30),
+                    "active_k": len(non_sharers_active_d30),
+                    "band": qualitative_band(
+                        len(non_sharers_active_d30), len(non_sharers_d30)
+                    ),
+                },
+                "note": "Counts and qualitative bands only — no p-values at small n.",
+            },
+            "g1_e_vault_turnover": g1_e_vault_turnover,
         },
         "funnel_counts": {
             "beta_signup": store.count_events("beta_signup"),

@@ -1,14 +1,14 @@
 """Gate-1 metric hooks for the v4.1 card layer (behind `cards_v4_1`).
 
-The beta-cohort measurement pipeline (docs/beta-plan.md §5: append-only
-event store keyed by opaque user_id, email as the only PII, aggregate-only
-reporting) is NOT yet in this repo — there is no event store / auth DB here.
-These hooks are therefore INSTRUMENTATION STUBS: pure, deterministic
-computations over the stores that DO exist server-side (the trial ledger,
-the card registry, the vault, the share audit log), returning the named
-gate-1 metrics. When the measurement pipeline lands, each hook is replaced
-by the same-named query over the event store; the signatures and return
-shapes here are the contract.
+The append-only Gate-1 telemetry event store (`sift/web/telemetry.py`,
+keyed by opaque `user_id`, zero email PII, aggregate-only reporting) is now
+wired. Use :meth:`Metrics.from_telemetry_report` (or the module-level
+``from_telemetry_report`` alias) to convert a ``gate1_report()`` dictionary
+into the typed dataclass contracts below.
+
+The :class:`Metrics` instance methods remain read-only deterministic
+computations over the server-side operational stores (the trial ledger,
+card registry, vault, and share audit log) for direct engine-side checks.
 
 Metrics (per the v4.1 card task, gate-1 set):
 - d90_retention_split: D90 "active" (>=1 new unique trial in trailing 30d,
@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from sift import flags
 from sift.cards import CardRegistry
@@ -223,6 +224,88 @@ class Metrics:
             unanchored_hit_rate=(usu / un) if un else 0.0,
         )
 
+    @staticmethod
+    def from_telemetry_report(report: dict[str, Any]) -> dict[str, Any]:
+        """Bridge a ``sift.web.telemetry.gate1_report()`` dict into the typed
+        Gate-1 metric dataclasses (G1-a…G1-e). Cumulative report fields use
+        ``window_days=0`` in :class:`VaultTurnover`.
+        """
+        sec = report.get("secondary") or {}
+        g1a = sec.get("g1_a_d90_split_counts_only") or {}
+        ch = g1a.get("card_holders") or {}
+        nch = g1a.get("non_card_holders") or {}
+        ch_n, ch_k = int(ch.get("matured_n", 0)), int(ch.get("active_k", 0))
+        nch_n, nch_k = int(nch.get("matured_n", 0)), int(nch.get("active_k", 0))
+
+        g1b = sec.get("g1_b_ghost_ratio") or {}
+        g1c = sec.get("g1_c_anchored_vs_unanchored") or []
+        g1d = sec.get("g1_d_share_grant_d30_counts_only") or {}
+        sh = g1d.get("sharers") or {}
+        ns = g1d.get("non_sharers") or {}
+        sh_n, sh_k = int(sh.get("matured_n", 0)), int(sh.get("active_k", 0))
+        ns_n, ns_k = int(ns.get("matured_n", 0)), int(ns.get("active_k", 0))
+        g1e = sec.get("g1_e_vault_turnover") or {}
+
+        anchored_rows: list[dict[str, Any]] = []
+        for row in g1c:
+            a_n = int(row.get("anchored_trials", 0))
+            a_s = int(row.get("anchored_survivors", 0))
+            u_n = int(row.get("unanchored_trials", 0))
+            u_s = int(row.get("unanchored_survivors", 0))
+            anchored_rows.append({
+                "family": str(row.get("family", "")),
+                "scope_id": str(row.get("scope_id", "")),
+                "directional_read": str(row.get("directional_read", "insufficient_data")),
+                "metrics": AnchoredHitRate(
+                    anchored_trials=a_n,
+                    anchored_survivors=a_s,
+                    anchored_hit_rate=(a_s / a_n) if a_n else 0.0,
+                    unanchored_trials=u_n,
+                    unanchored_survivors=u_s,
+                    unanchored_hit_rate=(u_s / u_n) if u_n else 0.0,
+                ),
+            })
+
+        return {
+            "d90_retention_split": [
+                RetentionSplit(
+                    cohort="card_holders",
+                    users=ch_n,
+                    active_d90=ch_k,
+                    rate_d90=(ch_k / ch_n) if ch_n else 0.0,
+                ),
+                RetentionSplit(
+                    cohort="non_card_holders",
+                    users=nch_n,
+                    active_d90=nch_k,
+                    rate_d90=(nch_k / nch_n) if nch_n else 0.0,
+                ),
+            ],
+            "ghost_ratio": GhostRatio(
+                total_cards=int(g1b.get("total_cards", 0)),
+                active_ghosts=int(g1b.get("ghost_cards", 0)),
+                ghost_ratio=float(g1b.get("ghost_ratio", 0.0)),
+            ),
+            "anchored_vs_unanchored": anchored_rows,
+            "share_grant_d30_retention": ShareGrantRetention(
+                granted_users=sh_n,
+                granted_active_d30=sh_k,
+                granted_rate_d30=(sh_k / sh_n) if sh_n else 0.0,
+                non_granted_users=ns_n,
+                non_granted_active_d30=ns_k,
+                non_granted_rate_d30=(ns_k / ns_n) if ns_n else 0.0,
+            ),
+            "vault_turnover": VaultTurnover(
+                window_days=0,
+                active_vault_cards=int(g1e.get("cards_minted", 0)),
+                discards=int(g1e.get("cards_discarded", 0)),
+                discards_per_card=float(g1e.get("discard_per_mint_ratio", 0.0)),
+            ),
+        }
+
+
+from_telemetry_report = Metrics.from_telemetry_report
+
 
 __all__ = [
     "AnchoredHitRate",
@@ -232,4 +315,5 @@ __all__ = [
     "RetentionSplit",
     "ShareGrantRetention",
     "VaultTurnover",
+    "from_telemetry_report",
 ]
