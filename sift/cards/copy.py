@@ -353,7 +353,15 @@ def verdict_framing(
     _require_flag(handle)
     v = str(verdict).strip().lower()
     if v == "killed":
-        stage = (killed_at or "screen").strip().upper()
+        raw_stage = (killed_at or "screen").strip()
+        if raw_stage == "bronze_floor_not_met":
+            text = (
+                "Killed at the bronze floor — this is the product working. "
+                "Most candidates do not clear the pre-registered significance and "
+                "after-cost durability floor; recording the kill keeps the registry honest."
+            )
+            return assert_copy_clean(text)
+        stage = raw_stage.upper()
         text = (
             f"Killed at stage {stage} — this is the product working. "
             f"Most candidates do not survive the pre-registered stress test; "

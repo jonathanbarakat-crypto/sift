@@ -29,22 +29,39 @@ def _blocks(R, S=S_CSCV):
 
 
 def _reference_pbo(R, S=S_CSCV):
-    """Independent brute-force PBO: P(lambda >= 0), rank 0 = best OOS,
-    lambda = log((rank+0.5)/(N-rank+0.5)). Boundary lambda == 0 counts as
-    overfit (>= 0) — the documented convention."""
+    """Independent brute-force PBO using Sharpe ranking, mid-rank tie handling,
+    and symmetric logit log((rank + 0.5) / (N - rank - 0.5))."""
     R = np.asarray(R, float)
     T, N = R.shape
-    blocks = _blocks(R, S)
+    b = T // S
+    R_use = R[: b * S]
+    blocks_3d = R_use.reshape(S, b, N)
+    s1 = blocks_3d.sum(axis=1)
+    s2 = (blocks_3d * blocks_3d).sum(axis=1)
     K = S // 2
-    idx = np.arange(S)
+    M = K * b
+
+    def _sr(indices):
+        sum1 = s1[list(indices)].sum(axis=0)
+        mean = sum1 / M
+        if M < 2:
+            return mean
+        sum2 = s2[list(indices)].sum(axis=0)
+        var = np.maximum((sum2 - (sum1 * sum1) / M) / (M - 1.0), 0.0)
+        std = np.sqrt(var)
+        return np.divide(mean, std, out=mean.copy(), where=(std > 1e-12))
+
+    idx = list(range(S))
     lams = []
-    for train in combinations(range(S), K):
-        train = np.array(train)
-        test = np.array([i for i in idx if i not in train])
-        winner = int(np.argmax(blocks[train].sum(axis=0)))
-        oos = blocks[test].sum(axis=0)
-        rank = int(np.sum(oos > oos[winner]))
-        lams.append(math.log((rank + 0.5) / (N - rank + 0.5)))
+    for train in combinations(idx, K):
+        train_set = set(train)
+        test = [i for i in idx if i not in train_set]
+        winner = int(np.argmax(_sr(train)))
+        oos = _sr(test)
+        n_better = int(np.sum(oos > oos[winner]))
+        n_tied = int(np.sum(oos == oos[winner]))
+        rank = n_better + 0.5 * (n_tied - 1)
+        lams.append(math.log((rank + 0.5) / (N - rank - 0.5)))
     return float(np.mean(np.array(lams) >= 0.0))
 
 
@@ -116,42 +133,64 @@ def test_cscv_pbo_single_config_returns_none_not_zero():
     assert stats.cscv_pbo(R2, S=S_CSCV, seed=1) is None
 
 
-def _tie_rich_matrix(seed=2024):
-    """N=4 matrix on a coarse 0.5 grid: block sums tie frequently, so a known
-    set of CSCV splits has the IS winner at OOS rank exactly N/2 = 2, i.e.
-    lambda == log(2.5/2.5) == 0 (the boundary). Deterministic."""
-    rng = np.random.Generator(np.random.PCG64(seed))
-    R = rng.normal(0, 1, (S_CSCV * 16, 4))
-    return np.round(R * 2) / 2
+def _tie_rich_matrix():
+    """N=3 (odd N) matrix with coarse discrete levels across S=16 blocks so
+    rank=1 (exact OOS median under symmetric N - rank - 0.5, lambda == 0.0)
+    occurs frequently under Sharpe ranking."""
+    rng = np.random.Generator(np.random.PCG64(2024))
+    return np.round(rng.normal(0.0, 0.01, (S_CSCV, 3)), 4)
 
 
 def test_cscv_pbo_lambda_zero_boundary_counts_as_overfit():
-    """Documented boundary convention: lambda == 0 (IS winner at exactly the
-    OOS median, rank == N/2) counts as OVERFIT (PBO side, >= 0). The tie-rich
-    fixture produces lambda == 0 on a known set of splits; the implementation
-    must count them on the PBO side exactly as the brute-force reference does
-    (under a strict ``> 0`` comparison the zeros would be dropped, under the
-    old ``<= 0`` they landed on the 1-PBO side)."""
+    """Documented boundary convention: lambda == 0 (IS winner at the exact OOS
+    median: rank=1 for N=3) counts as OVERFIT (>= 0)."""
     R = _tie_rich_matrix()
-    blocks = _blocks(R)
+    b = 1
+    blocks_3d = R[: S_CSCV * b].reshape(S_CSCV, b, 3)
+    s1 = blocks_3d.sum(axis=1)
+    s2 = (blocks_3d * blocks_3d).sum(axis=1)
     K = S_CSCV // 2
-    idx = np.arange(S_CSCV)
+    M = K * b
+
+    def _sr(indices):
+        sum1 = s1[list(indices)].sum(axis=0)
+        mean = sum1 / M
+        sum2 = s2[list(indices)].sum(axis=0)
+        var = np.maximum((sum2 - (sum1 * sum1) / M) / (M - 1.0), 0.0)
+        std = np.sqrt(var)
+        return np.divide(mean, std, out=mean.copy(), where=(std > 1e-12))
+
+    idx = list(range(S_CSCV))
     lams = []
-    for train in combinations(range(S_CSCV), K):
-        train = np.array(train)
-        test = np.array([i for i in idx if i not in train])
-        winner = int(np.argmax(blocks[train].sum(axis=0)))
-        oos = blocks[test].sum(axis=0)
-        rank = int(np.sum(oos > oos[winner]))
-        lams.append(math.log((rank + 0.5) / (4 - rank + 0.5)))
+    for train in combinations(idx, K):
+        train_set = set(train)
+        test = [i for i in idx if i not in train_set]
+        winner = int(np.argmax(_sr(train)))
+        oos = _sr(test)
+        n_better = int(np.sum(oos > oos[winner]))
+        n_tied = int(np.sum(oos == oos[winner]))
+        rank = n_better + 0.5 * (n_tied - 1)
+        lams.append(math.log((rank + 0.5) / (3 - rank - 0.5)))
     lams = np.array(lams)
-    n_zero = int((lams == 0.0).sum())
-    assert n_zero > 0                       # the fixture DOES hit the boundary
+    assert int(np.sum(np.isclose(lams, 0.0))) > 0
     pbo = stats.cscv_pbo(R, S=S_CSCV, seed=1)
-    assert pbo == pytest.approx(float(np.mean(lams >= 0)), abs=1e-12)
+    assert pbo == pytest.approx(float(np.mean(lams >= 0.0)), abs=1e-12)
     assert pbo == pytest.approx(_reference_pbo(R), abs=1e-12)
-    # the zeros genuinely move the value: >= counts them, > would not
-    assert float(np.mean(lams >= 0)) != float(np.mean(lams > 0))
+    assert float(np.mean(lams >= 0.0)) != float(np.mean(lams > 0.0))
+
+
+def test_cscv_pbo_odd_n_symmetry_all_flat_and_non_finite():
+    """H4: odd-N symmetric logit gives PBO=0.5 under symmetric random draws,
+    all-zero flat configs tie at mid-rank median -> PBO=1.0, and non-finite fails closed."""
+    S = 16
+    # All-identical flat configs: every config ties at mid-rank (N-1)/2 -> lam == 0.0 -> 1.0
+    for N in (3, 9):
+        flat = np.zeros((S * 4, N))
+        assert stats.cscv_pbo(flat, S=S) == pytest.approx(1.0, abs=1e-12)
+    # Odd N=9 non-finite cell fails closed (returns None)
+    R_nan = np.random.Generator(np.random.PCG64(9)).normal(0.0, 0.01, (S * 8, 9))
+    R_nan[10, 4] = np.nan
+    assert stats.cscv_pbo(R_nan, S=S) is None
 
 
 # -- S5 verdict: fail closed on missing stats ---------------------------------

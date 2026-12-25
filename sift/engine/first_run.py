@@ -503,7 +503,9 @@ def ledger_summary(ledger: Ledger) -> dict:
     con = ledger.con
     trials = con.execute("SELECT verdict, survivor_class, COUNT(*) c FROM trial GROUP BY verdict, survivor_class").fetchall()
     stages = con.execute("SELECT stage, status, COUNT(*) c FROM stage_result GROUP BY stage, status ORDER BY stage, status").fetchall()
-    strata = con.execute("SELECT scope_id, n_trials, var_stat FROM stratum_stats").fetchall()
+    strata = con.execute(
+        "SELECT family, scope_id, n_trials, var_stat FROM stratum_stats"
+    ).fetchall()
     return {
         "by_verdict_class": [dict(r) for r in trials],
         "stages": [dict(r) for r in stages],
