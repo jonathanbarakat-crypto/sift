@@ -37,6 +37,7 @@ import concurrent.futures
 import contextlib
 import csv
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -48,7 +49,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -497,10 +498,64 @@ def _extract_token(request: Request) -> str | None:
     return cookie_tok.strip() if cookie_tok else None
 
 
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_HTML_CSP = (
+    "default-src 'self'; script-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; connect-src 'self'; "
+    "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+)
+_BASE_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+
+
+def _trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    raw = os.environ.get("SIFT_TRUSTED_PROXIES", "")
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw.split(","):
+        token = entry.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _is_trusted_proxy(host: str | None) -> bool:
+    if not host:
+        return False
+    nets = _trusted_proxy_networks()
+    if not nets:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in nets)
+
+
 def _client_ip(request: Request) -> str:
-    if request.client and request.client.host:
-        return str(request.client.host)
-    return "unknown"
+    direct = str(request.client.host) if (request.client and request.client.host) else ""
+    if direct and _is_trusted_proxy(direct):
+        nets = _trusted_proxy_networks()
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for part in reversed(parts):
+                try:
+                    ip_obj = ipaddress.ip_address(part)
+                except ValueError:
+                    break
+                if not any(ip_obj in net for net in nets):
+                    return str(ip_obj)
+    return direct or "unknown"
 
 
 def _cookie_secure(request: Request) -> bool:
@@ -508,7 +563,69 @@ def _cookie_secure(request: Request) -> bool:
         return True
     if os.environ.get("SIFT_COOKIE_SECURE", "0") in ("1", "true", "True", "yes"):
         return True
-    return request.url.scheme == "https"
+    if request.url.scheme == "https":
+        return True
+    direct = str(request.client.host) if (request.client and request.client.host) else None
+    if _is_trusted_proxy(direct):
+        xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if xfp == "https":
+            return True
+    return False
+
+
+def _normalize_origin(raw: str) -> str | None:
+    cleaned = raw.strip().rstrip("/").lower()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _allowed_origins() -> frozenset[str]:
+    raw = os.environ.get("SIFT_ALLOWED_ORIGINS", "")
+    out: set[str] = set()
+    for item in raw.split(","):
+        norm = _normalize_origin(item)
+        if norm is not None:
+            out.add(norm)
+    return frozenset(out)
+
+
+def _expected_same_origin(request: Request) -> str | None:
+    direct = str(request.client.host) if (request.client and request.client.host) else None
+    if _is_trusted_proxy(direct):
+        scheme = (
+            (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+            or request.url.scheme.lower()
+        )
+        host = (
+            (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+            or (request.headers.get("host") or "").strip().lower()
+        )
+    else:
+        scheme = request.url.scheme.lower()
+        host = (request.headers.get("host") or "").strip().lower()
+    if not scheme or not host:
+        return None
+    return f"{scheme}://{host}".rstrip("/")
+
+
+def _apply_security_headers(request: Request, response: Response) -> Response:
+    for hk, hv in _BASE_SECURITY_HEADERS.items():
+        response.headers[hk] = hv
+    if _cookie_secure(request):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    ctype = (response.headers.get("content-type") or "").lower()
+    if ctype.startswith("text/html"):
+        response.headers["Content-Security-Policy"] = _HTML_CSP
+    if request.url.path.startswith("/api/private/"):
+        for hk, hv in _PRIVATE_HEADERS.items():
+            response.headers[hk] = hv
+    return response
 
 
 def _require_json_content_type(request: Request) -> None:
@@ -627,12 +744,25 @@ def create_app(
     app.state.runtime = runtime
 
     @app.middleware("http")
-    async def _private_headers_middleware(request: Request, call_next):
+    async def _security_and_csrf_middleware(request: Request, call_next):
+        if request.method.upper() in _UNSAFE_METHODS and request.url.path.startswith("/api/"):
+            raw_origin = request.headers.get("origin")
+            auth_hdr = (request.headers.get("authorization") or "").strip().lower()
+            has_bearer = auth_hdr.startswith("bearer ") and len(auth_hdr) > 7
+            if raw_origin is not None and not has_bearer:
+                norm_origin = _normalize_origin(raw_origin)
+                allowed = _allowed_origins()
+                same_origin = _expected_same_origin(request)
+                if norm_origin is None or (
+                    norm_origin not in allowed and norm_origin != same_origin
+                ):
+                    refused = _json(
+                        {"ok": False, "error": "Cross-origin request refused."},
+                        status_code=403,
+                    )
+                    return _apply_security_headers(request, refused)
         response = await call_next(request)
-        if request.url.path.startswith("/api/private/"):
-            for hk, hv in _PRIVATE_HEADERS.items():
-                response.headers[hk] = hv
-        return response
+        return _apply_security_headers(request, response)
 
     # Centralized compliance-guarded exception handlers (zero unguarded detail leaks).
     @app.exception_handler(HTTPException)
@@ -665,7 +795,22 @@ def create_app(
 
     @app.get("/api/health")
     async def api_health() -> JSONResponse:
-        return _json({"ok": True, "service": "sift-beta", "signals_only": True})
+        raw_vintage = getattr(runtime.catalog, "_wh_vintage", None)
+        vintage_prefix: str | None = None
+        if isinstance(raw_vintage, str):
+            cand = raw_vintage.strip().lower()[:12]
+            if len(cand) == 12 and all(ch in "0123456789abcdef" for ch in cand):
+                vintage_prefix = cand
+        return _json({
+            "ok": True,
+            "service": "sift-beta",
+            "signals_only": True,
+            "warehouse_ready": bool(runtime.catalog.has_warehouse),
+            "vintage_prefix": vintage_prefix,
+            "cards_v4_1": bool(flags.cards_v4_1_enabled()),
+            "decks_v4_2": bool(flags.decks_v4_2_enabled()),
+            "family_lead_lag": bool(flags.family_lead_lag_enabled()),
+        })
 
     @app.get("/api/onboarding")
     async def api_onboarding(request: Request) -> JSONResponse:
@@ -1861,7 +2006,7 @@ def main() -> None:
 
     port = int(os.environ.get("PORT", "8080"))
     host = os.environ.get("HOST", "127.0.0.1")
-    uvicorn.run(create_app(), host=host, port=port)
+    uvicorn.run(create_app(), host=host, port=port, proxy_headers=False, workers=1)
 
 
 if __name__ == "__main__":
