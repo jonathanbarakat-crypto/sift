@@ -349,7 +349,33 @@ DECK_GLOSSARY: dict[str, str] = {
         "every 21 trading days. Fixed rules are what make the test "
         "pre-registered."
     ),
+    "effective deck horizon": (
+        "The common overlap window used to stress-test a mixed-horizon deck — "
+        "equal to the narrowest horizon among the deck's cards, evaluated with "
+        "that horizon's credibility-scaled threshold."
+    ),
 }
+
+
+def deck_horizon_label(
+    horizon_bucket: str,
+    effective_horizon_years: int | None = None,
+    handle: str | None = None,
+) -> str:
+    """Honest horizon label for deck faces and summaries (v4.4 §6).
+    Pure buckets read 'pure 25Y deck'; mixed buckets state their effective
+    common test window ('mixed deck — tested over 5Y')."""
+    _require_flag(handle)
+    hb = str(horizon_bucket).strip().lower()
+    if hb == "mixed":
+        if effective_horizon_years is not None:
+            return assert_deck_copy_clean(
+                f"mixed deck — tested over {int(effective_horizon_years)}Y"
+            )
+        return assert_deck_copy_clean("mixed-horizon deck")
+    if hb in ("5y", "10y", "15y", "25y"):
+        return assert_deck_copy_clean(f"pure {hb.upper()} deck")
+    raise DeckCopyError(f"unknown deck horizon {horizon_bucket!r} — refused")
 
 
 def deck_glossary(handle: str | None = None) -> dict[str, str]:
@@ -509,6 +535,8 @@ def build_deck_artifact(
     deck_id: str,
     bucket: str,
     rank: str | None,
+    horizon_bucket: str | None = None,
+    effective_horizon_years: int | None = None,
     stage_stats: dict | None = None,
     watermark_handle: str,
     now: float,
@@ -524,9 +552,27 @@ def build_deck_artifact(
     rank_label = (
         deck_rank_label(rank, handle=handle) if rank is not None else None
     )
+    hb_clean = (
+        str(horizon_bucket).strip().lower()
+        if horizon_bucket is not None
+        else None
+    )
+    eff_h = (
+        int(effective_horizon_years)
+        if effective_horizon_years is not None
+        else None
+    )
+    h_label = (
+        deck_horizon_label(hb_clean, effective_horizon_years=eff_h, handle=handle)
+        if hb_clean is not None
+        else None
+    )
     artifact = {
         "deck_id": deck_id,
         "bucket": bucket,  # pre-registered grid label
+        "horizon_bucket": hb_clean,
+        "effective_horizon_years": eff_h,
+        "horizon_label": h_label,
         "rank": (str(rank).strip().upper() if rank is not None else None),
         "rank_label": rank_label,
         "explainer": deck_explainer(bucket=bucket, handle=handle),
@@ -594,6 +640,7 @@ __all__ = [
     "deck_event_copy",
     "deck_explainer",
     "deck_glossary",
+    "deck_horizon_label",
     "deck_rank_label",
     "deck_rank_phrase",
     "deck_telemetry_caveat",

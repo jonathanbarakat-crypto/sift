@@ -155,17 +155,17 @@ def test_zero_ticker_price_banned_phrase_or_pii_leak_across_all_endpoints(tmp_pa
             {
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
             {
                 "slot_a": {"kind": "symbol", "value": "JPM"},
                 "slot_b": {"kind": "random", "subspace": "all"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
             {
                 "slot_a": {"kind": "random", "subspace": "all"},
                 "slot_b": {"kind": "random", "subspace": "all"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         ]
         minted_card_ids = []
@@ -381,9 +381,9 @@ def test_c2_english_word_tickers_no_false_500_while_blocking_real_leaks(tmp_path
         assert tc.get("/api/mining/catalog", headers=h).status_code == 200
 
         for run_req in (
-            {"slot_a": {"kind": "symbol", "value": "AAPL"}, "slot_b": {"kind": "symbol", "value": "MSFT"}, "scope_id": "free_5y_top1k"},
-            {"slot_a": {"kind": "symbol", "value": "BRK-B"}, "slot_b": {"kind": "random", "subspace": "all"}, "scope_id": "free_5y_top1k"},
-            {"slot_a": {"kind": "random", "subspace": "all"}, "slot_b": {"kind": "random", "subspace": "all"}, "scope_id": "free_5y_top1k"},
+            {"slot_a": {"kind": "symbol", "value": "AAPL"}, "slot_b": {"kind": "symbol", "value": "MSFT"}, "scope_id": "horizon_5y_top1k"},
+            {"slot_a": {"kind": "symbol", "value": "BRK-B"}, "slot_b": {"kind": "random", "subspace": "all"}, "scope_id": "horizon_5y_top1k"},
+            {"slot_a": {"kind": "random", "subspace": "all"}, "slot_b": {"kind": "random", "subspace": "all"}, "scope_id": "horizon_5y_top1k"},
         ):
             r_run = tc.post("/api/mining/runs", headers=h, json=run_req)
             assert r_run.status_code == 202, r_run.text

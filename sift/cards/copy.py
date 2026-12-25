@@ -223,10 +223,46 @@ GLOSSARY: dict[str, str] = {
         "shows which stages passed."
     ),
     "survivor class": (
-        "The verdict class of the underlying trial. Only 'validated-green' "
-        "(full-depth registry validation) mints a card."
+        "The verdict class of the underlying trial. 'validated-green' means "
+        "every pre-registered stage on the card's horizon cleared."
+    ),
+    "horizon": (
+        "The pre-registered historical window (5Y, 10Y, 15Y, or 25Y) over "
+        "which this card was tested. Narrower horizons require stricter "
+        "credibility-scaled thresholds so tiers stay comparable."
+    ),
+    "sub-window consistency": (
+        "How evenly the relationship held across 5 equal contiguous blocks of "
+        "its horizon, checking that it is not a single-event spike."
+    ),
+    "effective deck horizon": (
+        "The common overlap window used to test a mixed-horizon deck — equal "
+        "to the narrowest horizon among the deck's cards."
     ),
 }
+
+
+def horizon_badge(horizon_years: int | None) -> str | None:
+    """Compact horizon badge ('5Y', '10Y', '15Y', '25Y') for card faces."""
+    if horizon_years is None:
+        return None
+    return assert_copy_clean(f"{int(horizon_years)}Y")
+
+
+def history_status_label(status: str | None) -> str | None:
+    """Plain-language provenance label for the card's horizon depth (v4.4 §6).
+    Never uses ALL-CAPS acronyms that would trip the ticker leak guard."""
+    if status is None:
+        return None
+    mapping = {
+        "full_depth": "full depth (25-year window)",
+        "listing_limited": "limited by listing history",
+        "deeper_available": "deeper horizons available",
+    }
+    lbl = mapping.get(str(status))
+    if lbl is None:
+        raise CopyError(f"unknown history_status {status!r} — refused")
+    return assert_copy_clean(lbl)
 
 
 def glossary_entry(term: str, handle: str | None = None) -> str:
@@ -408,8 +444,10 @@ __all__ = [
     "glossary",
     "glossary_entry",
     "health_phrase",
+    "history_status_label",
     "hit_loop_hint",
     "hit_notification_copy",
+    "horizon_badge",
     "mint_baseline_note",
     "onboarding_statement",
     "tos_acceptance_text",

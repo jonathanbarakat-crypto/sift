@@ -34,27 +34,27 @@ def _planted_pair(T=250, phi=0.9, seed=7):
     return np.exp(lx), np.exp(ly)
 
 
-def _make_warehouse(tmp_path):
+def _make_warehouse(tmp_path, *, n_bars: int = 1350):
     root = str(tmp_path / "wh")
-    x, y = _planted_pair()
+    x, y = _planted_pair(T=n_bars)
     rng = np.random.default_rng(11)
     syms = ["AAA.US", "BBB.US", "CCC.US", "DDD.US"]
     for k, s in enumerate(syms):
         if s == "AAA.US":
             px, py = x, y
         else:
-            px = 50 * np.exp(np.cumsum(rng.normal(0, 0.012, 250)))
-            py = 50 * np.exp(np.cumsum(rng.normal(0, 0.012, 250)))
+            px = 50 * np.exp(np.cumsum(rng.normal(0, 0.012, n_bars)))
+            py = 50 * np.exp(np.cumsum(rng.normal(0, 0.012, n_bars)))
         rows = []
-        for t in range(250):
-            d = (pd.Timestamp("2025-11-17") + pd.Timedelta(days=t)).date()
+        for t in range(n_bars):
+            d = (pd.Timestamp("2020-01-02") + pd.Timedelta(days=t)).date()
             rows.append({"date": d, "open": px[t], "high": px[t], "low": px[t],
                          "close": px[t], "adjusted_close": px[t], "volume": 1e6,
                          "dollar_volume": px[t] * 1e6, "symbol": s, "exchange": "US"})
         wh.write_parquet_atomic(pd.DataFrame(rows), wh.eod_parquet_path(root, "US", s.replace(".US", "")))
         rows2 = []
-        for t in range(250):
-            d = (pd.Timestamp("2025-11-17") + pd.Timedelta(days=t)).date()
+        for t in range(n_bars):
+            d = (pd.Timestamp("2020-01-02") + pd.Timedelta(days=t)).date()
             rows2.append({"date": d, "open": py[t], "high": py[t], "low": py[t],
                           "close": py[t], "adjusted_close": py[t], "volume": 1e6,
                           "dollar_volume": py[t] * 1e6, "symbol": s, "exchange": "US"})
@@ -65,8 +65,9 @@ def _make_warehouse(tmp_path):
     os.makedirs(uroot, exist_ok=True)
     uni = pd.DataFrame({"rank": [1, 2, 3, 4], "symbol": ["AAA.US", "AAA_Y.US", "CCC.US", "DDD.US"],
                         "exchange": ["US"] * 4, "avg_dollar_volume": [1e8, 1e8, 1e7, 1e7],
-                        "bars": [250] * 4, "first_date": ["2025-11-17"] * 4,
-                        "last_date": ["2026-11-13"] * 4, "asof": "2026-11-15",
+                        "bars": [n_bars] * 4, "first_date": ["2020-01-02"] * 4,
+                        "last_date": [str((pd.Timestamp("2020-01-02") + pd.Timedelta(days=n_bars - 1)).date())] * 4,
+                        "asof": str((pd.Timestamp("2020-01-02") + pd.Timedelta(days=n_bars)).date()),
                         "ended_before_asof": [False] * 4, "delisted": [False] * 4,
                         "in_top_n": [True] * 4})
     uni_path = os.path.join(uroot, "top1000_pit_test.parquet")
@@ -81,27 +82,32 @@ def test_first_run_end_to_end_synthetic(tmp_path):
     meas_path = str(tmp_path / "meas.json")
     meas = fr.run_pairs(root, uni_path, ledger, max_pairs=6, formation=60, s2_B=50,
                         measurements_path=meas_path, max_universe=4)
-    assert meas["scope"] == "free_1y_top1k"
+    assert meas["scope"] == "horizon_5y_top1k"
+    assert meas["discovery_bars"] == 1260
     assert meas["n_pairs"] == 6
     assert meas["unique_trials"] == 6
     assert meas["corr_matrix_bytes"] == 4 * 4 * 8
     assert os.path.exists(meas_path)
     m = json.load(open(meas_path))
     # ledger summary present and stratified by scope
-    assert m["ledger"]["strata"][0]["scope_id"] == "free_1y_top1k"
+    assert m["ledger"]["strata"][0]["scope_id"] == "horizon_5y_top1k"
     assert m["ledger"]["total_trials"] == 6
     # unique trials are orders of magnitude more expensive than cached re-register
     assert m["unique_wall_s_mean"] > 10 * m["cached_wall_s_mean_rereg"]
-    # the planted pair (AAA, AAA_Y) should pass S0 and reach S2 (the AR(1)
-    # spread gives a strong mean-reversion statistic); S1 is a screen on the
-    # spread-return mean, which is ~0 for a pure AR(1) — so assert S0 pass +
-    # the pair reaching at least S2 is NOT required; assert S0 pass and that
-    # the stage pipeline recorded rows (not crashed).
     planted = [r for r in m["rows"] if r["pair"] == ["AAA.US", "AAA_Y.US"]]
     assert planted, "planted pair must be among candidates"
     stages = planted[0]["stages"]
     assert stages["s0"] == "pass"
     assert "s1" in stages  # pipeline recorded rows through the short-circuit
+
+
+def test_first_run_insufficient_history_fails_closed(tmp_path):
+    import pytest
+    root, uni_path = _make_warehouse(tmp_path, n_bars=250)
+    with pytest.raises(SystemExit, match="insufficient discovery history"):
+        fr.run_pairs(root, uni_path, str(tmp_path / "l.db"), max_pairs=6,
+                     formation=60, s2_B=50,
+                     measurements_path=str(tmp_path / "m.json"), max_universe=4)
 
 
 def test_skip_list_returns_same_trial_id(tmp_path):

@@ -467,13 +467,16 @@ class CardImageRenderer:
                 _rgb(PALETTE["BG"]), anchor="lm")
         y += band_h + 18
 
-        # chips row (family, scope, sector aggregate, survivor, ghost)
-        chips = [
+        # chips row (horizon badge, family, scope, sector aggregate, survivor, ghost)
+        chips = []
+        if face.get("horizon_badge"):
+            chips.append(f"{face['horizon_badge']} horizon")
+        chips.extend([
             str(face.get("family", "?")),
             str(face.get("scope_id", "?")),
             str((face.get("sector_aggregate") or {}).get("bucket", "aggregate")),
             str(face.get("survivor_class", "?")),
-        ]
+        ])
         if face.get("ghost_no"):
             chips.append(f"ghost #{face['ghost_no']}")
         cx, cy = x0, y
@@ -528,6 +531,16 @@ class CardImageRenderer:
         if gs.get("s5_full_depth_t") is not None:
             lines.append(f"s5 full-depth t = {float(gs['s5_full_depth_t']):.2f}"
                          f" ({gs.get('s5_status')})")
+        elif gs.get("s4_t_net") is not None:
+            parts = [f"s4 t = {float(gs['s4_t_net']):.2f}"]
+            if gs.get("s4_pbo") is not None:
+                parts.append(f"pbo = {float(gs['s4_pbo']):.2f}")
+            if (gs.get("subwindow_n_positive") is not None
+                    and gs.get("subwindow_n_blocks") is not None):
+                parts.append(
+                    f"periods = {int(gs['subwindow_n_positive'])}/{int(gs['subwindow_n_blocks'])}"
+                )
+            lines.append(" · ".join(parts))
         spec = face.get("specifics") or {}
         if spec:
             lines.append(" · ".join(f"{str(k).replace('_', ' ')} {v}" for k, v in spec.items()))

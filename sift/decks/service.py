@@ -57,20 +57,34 @@ def _require_flag(handle: str | None = None) -> None:
 
 def ranked_membership(cards: list[Card], bucket: dict,
                       sector_of: dict[str, str] | None = None) -> list[str]:
-    """Deterministic ranked-deck membership: top-K by card tier within the
-    bucket, K = bucket size. Filters: family mix (card.family in the mix,
-    matching pairs/lead_lag) and the optional sector split (sector_of maps
-    card_id -> GICS bucket label; bucket sector 'all' keeps everything).
-    Ties broken by card_id so membership is fully deterministic.
+    """Deterministic ranked-deck membership (v4.2 §4 + v4.4 §5.1-§5.2):
+    top-K by card tier within the bucket, K = bucket size.
 
-    Returns the sorted list of member card ids (length == K). Raises
-    DeckError if the bucket has fewer than K eligible cards (a ranked deck
-    is only registered when its membership is fully determined)."""
+    Filters:
+    - regular cards only (ghosts excluded);
+    - family mix (pairs / lead_lag);
+    - optional sector split ("all" or exact GICS label);
+    - horizon ("mixed" accepts any horizon; "5y"/"10y"/"15y"/"25y" accepts
+      only cards with matching `horizon_years`).
+
+    No-duplicate-connection rule (v4.4 §5.1, ALWAYS enforced): at most one
+    card per non-null `connection_key` may enter a deck. Among cards sharing
+    the same `connection_key`, the single winner is chosen deterministically
+    by: (1) highest tier, (2) deepest horizon (25y > 15y > 10y > 5y),
+    (3) smallest card_id.
+
+    Returns the selected list of member card ids (length == K). Raises
+    DeckError if the bucket has fewer than K eligible unique-connection cards."""
     K = int(bucket["size"])
     sector = bucket.get("sector", gcfg.DECK_SECTOR_ALL)
     fams = set(bucket.get("family_mix") or ["pairs"])
     fam_map = {"pairs": "pairs", "lead_lag": "lead_lag", "lead-lag": "lead_lag"}
-    eligible = []
+    horizon = str(bucket.get("horizon", gcfg.DECK_HORIZON_MIXED)).strip().lower()
+    if horizon not in gcfg.DECK_HORIZONS:
+        raise DeckError(f"horizon {horizon!r} not in the fixed grid {gcfg.DECK_HORIZONS}")
+    req_years = gcfg.DECK_HORIZON_YEARS.get(horizon)
+
+    eligible: list[Card] = []
     for c in cards:
         if c.kind != "regular":
             continue
@@ -80,13 +94,43 @@ def ranked_membership(cards: list[Card], bucket: dict,
             lbl = (sector_of or {}).get(c.card_id)
             if lbl is not None and lbl != sector:
                 continue
+        if req_years is not None and c.horizon_years != req_years:
+            continue
         eligible.append(c)
-    eligible.sort(key=lambda c: (-_CARD_TIER_ORDER.get(c.tier, 0), c.card_id))
-    if len(eligible) < K:
-        raise DeckError(
-            f"bucket size {K} not satisfiable: only {len(eligible)} eligible cards"
+
+    def _rank_key(c: Card) -> tuple[int, int, str]:
+        return (
+            -_CARD_TIER_ORDER.get(c.tier, 0),
+            -(int(c.horizon_years) if c.horizon_years is not None else 0),
+            c.card_id,
         )
-    return [c.card_id for c in eligible[:K]]
+
+    eligible.sort(key=_rank_key)
+
+    # Deduplicate by opaque connection_key (v4.4 §5.1): first seen wins
+    # because `eligible` is already sorted by (_rank_key).
+    deduped: list[Card] = []
+    seen_conn: set[str] = set()
+    for c in eligible:
+        if c.connection_key is not None:
+            if c.connection_key in seen_conn:
+                continue
+            seen_conn.add(c.connection_key)
+        deduped.append(c)
+
+    if len(deduped) < K:
+        raise DeckError(
+            f"bucket size {K} not satisfiable: only {len(deduped)} eligible unique-connection cards"
+        )
+    return [c.card_id for c in deduped[:K]]
+
+
+def _effective_horizon_for_cards(member_cards: list[Card]) -> int | None:
+    """Common overlap horizon in years = min(horizon_years) across member
+    cards that carry a canonical horizon (v4.4 §5.3). None when no member
+    card has a canonical horizon."""
+    hs = [int(c.horizon_years) for c in member_cards if c.horizon_years is not None]
+    return min(hs) if hs else None
 
 
 class DeckService:
@@ -105,32 +149,76 @@ class DeckService:
                         sector_of: dict[str, str] | None = None,
                         pool: list[Card] | None = None,
                         now: float | None = None) -> Deck:
-        """Register a ranked deck: deterministic top-K membership in the
-        bucket, dedupe on (scope, bucket config, vintage). Read-back via the
-        registry. Flag off -> DeckError(flag_off)."""
+        """Register a ranked deck: deterministic top-K unique-connection
+        membership in the bucket, dedupe on (scope, bucket config, vintage)."""
         _require_flag(owner_handle)
+        hb = str(bucket.get("horizon", gcfg.DECK_HORIZON_MIXED)).strip().lower()
+        is_h_scope = gcfg.is_horizon_scope(scope_id)
+        if hb in gcfg.DECK_HORIZON_YEARS and is_h_scope:
+            exp_h = gcfg.horizon_years(scope_id)
+            if exp_h != gcfg.DECK_HORIZON_YEARS[hb]:
+                raise DeckError(
+                    f"pure horizon bucket {hb!r} does not align with scope_id {scope_id!r}"
+                )
         if pool is None:
             pool = self.cards.all_cards()
+        if is_h_scope:
+            is_synth_deck = str(scope_id).startswith("synthetic_")
+            pool = [
+                c for c in pool
+                if c.horizon_years is not None
+                and gcfg.is_horizon_scope(c.scope_id)
+                and (str(c.scope_id).startswith("synthetic_") == is_synth_deck)
+            ]
         members = ranked_membership(pool, bucket, sector_of=sector_of)
+        by_id = {c.card_id: c for c in pool}
+        member_cards = [by_id[cid] for cid in members if cid in by_id]
+        eff_h = _effective_horizon_for_cards(member_cards)
+        if is_h_scope and eff_h is None:
+            raise DeckError("horizon-scoped deck requires member cards with non-null horizon_years")
         return self.decks.register_ranked(
             scope_id=scope_id, config=bucket, member_card_ids=members,
             owner_handle=owner_handle, data_vintage_hash=data_vintage_hash,
-            now=now,
+            effective_horizon_years=eff_h, now=now,
         )
 
     def register_custom(self, *, scope_id: str, member_card_ids: list[str],
                         owner_handle: str, data_vintage_hash: str,
                         now: float | None = None) -> Deck:
         """Custom hand-picked deck: INFORMATIONAL ONLY (amber, unranked,
-        unshareable). Membership is arbitrary; S6 may score it for the
-        owner's own view but no rank is ever assigned."""
+        unshareable). Enforces v4.4 §5.1 no-duplicate-connection across
+        horizons (fail closed with DeckError)."""
         _require_flag(owner_handle)
-        for cid in member_card_ids:
-            self.cards.assert_owned(cid, owner_handle)  # non-transferable; owner's own cards only
+        is_h_scope = gcfg.is_horizon_scope(scope_id)
+        is_synth_deck = str(scope_id).startswith("synthetic_")
+        seen_conn: set[str] = set()
+        member_cards: list[Card] = []
+        for cid in sorted(set(member_card_ids)):
+            card = self.cards.assert_owned(cid, owner_handle)  # non-transferable
+            if is_h_scope:
+                if card.horizon_years is None or not gcfg.is_horizon_scope(card.scope_id):
+                    raise DeckError(
+                        f"horizon-scoped deck requires horizon_years on member card {cid!r}"
+                    )
+                if str(card.scope_id).startswith("synthetic_") != is_synth_deck:
+                    raise DeckError(
+                        f"cannot mix synthetic and warehouse cards in deck {scope_id!r}"
+                    )
+            if card.connection_key is not None:
+                if card.connection_key in seen_conn:
+                    raise DeckError(
+                        "duplicate underlying connection across horizons is not "
+                        "allowed in the same deck"
+                    )
+                seen_conn.add(card.connection_key)
+            member_cards.append(card)
+        eff_h = _effective_horizon_for_cards(member_cards)
+        if is_h_scope and eff_h is None:
+            raise DeckError("horizon-scoped deck requires member cards with non-null horizon_years")
         return self.decks.register_custom(
             scope_id=scope_id, member_card_ids=member_card_ids,
             owner_handle=owner_handle, data_vintage_hash=data_vintage_hash,
-            now=now,
+            effective_horizon_years=eff_h, now=now,
         )
 
     # -- S6 -------------------------------------------------------------------
@@ -167,15 +255,70 @@ class DeckService:
         now = time.time() if now is None else now
 
         R = np.asarray(component_returns, float)
-        if R.ndim != 2 or R.shape[1] != len(json_loads(deck.member_card_ids)):
+        member_ids = json_loads(deck.member_card_ids)
+        if R.ndim != 2 or R.shape[1] != len(member_ids):
             raise DeckError(
-                f"component_returns must be (T, K={len(json_loads(deck.member_card_ids))})"
+                f"component_returns must be (T, K={len(member_ids)})"
             )
+        if not np.all(np.isfinite(R)):
+            raise DeckError("component_returns contains non-finite cells")
+        orig_R_T = int(R.shape[0])
+        if prices is not None:
+            p_arr = np.asarray(prices, float)
+            if p_arr.ndim not in (1, 2) or p_arr.shape[0] != orig_R_T:
+                raise DeckError(
+                    f"prices row count {p_arr.shape[0] if p_arr.ndim >= 1 else 0} "
+                    f"does not match component_returns {orig_R_T}"
+                )
+            if not np.all(np.isfinite(p_arr)):
+                raise DeckError("prices contains non-finite cells")
+            prices_use: np.ndarray | None = p_arr
+        else:
+            prices_use = None
+        # v4.4 §5.3: resolve effective common horizon across member cards.
+        # For mixed decks (or pure-horizon decks), align R (and prices) to the
+        # trailing common overlap window T_eff and evaluate S6 against that
+        # effective horizon's exact credibility-scaled hurdle and CSCV S.
+        eff_h = deck.effective_horizon_years
+        if eff_h is None:
+            mcards: list[Card] = []
+            for cid in member_ids:
+                try:
+                    mcards.append(self.cards.get_card(cid))
+                except Exception:  # noqa: BLE001
+                    pass
+            eff_h = _effective_horizon_for_cards(mcards)
+        if gcfg.is_horizon_scope(deck.scope_id) and eff_h is None:
+            raise DeckError("horizon-scoped deck cannot run S6 with effective_horizon_years=None")
+        effective_scope_id = (
+            gcfg.horizon_scope_for_years(eff_h)
+            if eff_h in gcfg.HORIZON_SCOPE_FOR_YEARS
+            else None
+        )
+        if effective_scope_id is not None and gcfg.is_horizon_scope(deck.scope_id):
+            if str(deck.scope_id).startswith("synthetic_"):
+                effective_scope_id = f"synthetic_horizon_{int(eff_h)}y"
+        cscv_s = (
+            gcfg.horizon_cscv_s(effective_scope_id)
+            if effective_scope_id is not None
+            else 16
+        )
+        if effective_scope_id is not None:
+            t_eff = gcfg.scope_T(effective_scope_id)
+            if R.shape[0] < t_eff:
+                raise DeckError(
+                    f"insufficient component_returns depth {R.shape[0]} < required "
+                    f"{t_eff} for {effective_scope_id}"
+                )
+            if R.shape[0] > t_eff:
+                R = R[-t_eff:]
+                if prices_use is not None:
+                    prices_use = prices_use[-t_eff:]
         # realistic per-name half-spreads from the data (two pre-registered
         # proxies: max(liquidity_concentration, dispersion, floor); keep the
         # 100 bps conservative bound as fallback when no usable evidence)
-        if prices is not None:
-            est = s6stats.estimate_half_spread_bps(prices)
+        if prices_use is not None:
+            est = s6stats.estimate_half_spread_bps(prices_use)
         else:
             est = {"median_bps": gcfg.S6_HALF_SPREAD_BPS_CONSERVATIVE,
                    "source": "conservative_bound",
@@ -187,11 +330,8 @@ class DeckService:
         basket = s6stats.deck_basket_returns(R, cost_model=cost)
         net = basket["net"]
 
-        # PBO at depth via CSCV (S=16) over the deck's OWN component
-        # returns — a genuine multi-configuration matrix (K components).
-        # Undefined design (K<2 or T<S) -> None -> the pbo check FAILS
-        # CLOSED (soundness #2-deck); never a fabricated 0.0.
-        pbo = _deck_pbo(R, seed=seed)
+        # PBO at depth via CSCV over the deck's OWN component returns.
+        pbo = _deck_pbo(R, S=cscv_s, seed=seed)
 
         # deck stratum N (all registered deck trials in scope, kills included)
         n_stratum = self.decks.stratum_n(deck.scope_id)
@@ -207,7 +347,9 @@ class DeckService:
         v_stratum = _deck_stratum_variance(self.decks, deck.scope_id)
 
         verdict = s6stats.deck_gauntlet(
-            net, scope_id=deck.scope_id, p_perm=p_perm,
+            net, scope_id=deck.scope_id,
+            effective_scope_id=effective_scope_id,
+            p_perm=p_perm,
             n_stratum=n_stratum, v_stratum=v_stratum, n_eff=n_eff, pbo=pbo,
             n_cards=int(R.shape[1]),
         )
@@ -222,6 +364,10 @@ class DeckService:
             "K": int(R.shape[1]),
             "n_eff": n_eff, "name_overlap_mean": overlap,
             "pbo_computed": pbo is not None,
+            "pbo_S": cscv_s,
+            "horizon_bucket": deck.horizon,
+            "effective_horizon_years": eff_h,
+            "effective_scope_id": effective_scope_id or deck.scope_id,
             "min_trl_ok": bool(verdict["min_trl"] <= verdict["T_scope"]),
             "informational_only": deck.kind == "custom",
         })

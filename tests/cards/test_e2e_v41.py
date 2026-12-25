@@ -608,5 +608,6 @@ def test_production_hard_fail_on_ephemeral_hmac_secret(monkeypatch, tmp_path):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         s = _default_secret()
-    assert s == b"sift-dev-ephemeral-secret-not-for-production"
+    assert isinstance(s, bytes) and len(s) >= 32
+    assert s != b"sift-dev-ephemeral-secret-not-for-production"
     assert "ephemeral" in err.getvalue()

@@ -153,6 +153,7 @@ class CardFaceRenderer:
         from sift.cards import copy as card_copy
         trial_stages = {r["stage"]: dict(r) for r in self.ledger.stages(card.trial_id)}
         s5 = trial_stages.get("s5", {})
+        s4_detail = self.ledger.stage_detail(card.trial_id, "s4")
         s3 = trial_stages.get("s3", {})
         s2 = trial_stages.get("s2", {})
         s0 = trial_stages.get("s0", {})
@@ -165,6 +166,10 @@ class CardFaceRenderer:
             "ghost_no": card.ghost_no if (card.ghost_no or 0) > 0 else None,
             "family": card.family,                       # e.g. "pairs" — not a ticker
             "scope_id": card.scope_id,                   # labeled scope, honest
+            "horizon_years": card.horizon_years,
+            "horizon_badge": card_copy.horizon_badge(card.horizon_years),
+            "history_status": card.history_status,
+            "history_status_label": card_copy.history_status_label(card.history_status),
             "tier": card.tier,
             "survivor_class": card.survivor_class,
             "sector_aggregate": self._sector_aggregate(card),
@@ -173,6 +178,10 @@ class CardFaceRenderer:
                 "stages_passed": [s for s, r in trial_stages.items() if r["status"] == "pass"],
                 "s2_p_value": s2.get("p_value"),
                 "s3_dsr": s3.get("dsr"),
+                "s4_t_net": s4_detail.get("t_net"),
+                "s4_pbo": s4_detail.get("pbo"),
+                "subwindow_n_positive": s4_detail.get("subwindow_n_positive"),
+                "subwindow_n_blocks": s4_detail.get("subwindow_n_blocks"),
                 "s5_full_depth_t": s5.get("statistic"),
                 "s5_status": s5.get("status"),
             },

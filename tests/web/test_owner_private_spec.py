@@ -366,7 +366,7 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
             json={
                 "slot_a": {"kind": "symbol", "value": "MSFT"},
                 "slot_b": {"kind": "symbol", "value": "AAPL"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_dir.status_code == 202
@@ -388,7 +388,7 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
             json={
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_dir2.status_code == 202
@@ -439,7 +439,7 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
             json={
                 "slot_a": {"kind": "symbol", "value": "JPM"},
                 "slot_b": {"kind": "symbol", "value": "BAC"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_kill_dir.status_code == 202
@@ -457,7 +457,7 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
             json={
                 "slot_a": {"kind": "symbol", "value": "XOM"},
                 "slot_b": {"kind": "random", "subspace": "financials"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_anc.status_code == 202
@@ -485,7 +485,7 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
             json={
                 "slot_a": {"kind": "random", "subspace": "technology"},
                 "slot_b": {"kind": "random", "subspace": "technology"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_rnd.status_code == 202
@@ -523,8 +523,8 @@ def test_unified_slot_modes_private_spec_eligibility_isolation_and_kill_switch(t
 
 def test_c1_synthetic_examples_never_touch_production_epochs(tmp_path: Path):
     """C1: running synthetic examples FIRST isolates stats/epochs onto
-    synthetic_5y / synthetic_registry_depth; production free_5y_top1k freezes
-    epoch 1 directly from catalog._wh_panel_corr and _wh_m_screened."""
+    synthetic_horizon_5y / synthetic_registry_depth; production horizon_5y_top1k
+    freezes epoch 1 directly from catalog._wh_panel_corr and _wh_m_screened."""
     wh_root = tmp_path / "warehouse"
     _seed_sectored_pit_warehouse(wh_root)
 
@@ -540,39 +540,39 @@ def test_c1_synthetic_examples_never_touch_production_epochs(tmp_path: Path):
         alice = _signup(tc, "alice-c1@quant.io")
         h_alice = {"Authorization": f"Bearer {alice['session_token']}"}
 
-        # 1. Run synthetic example first (requests scope_id='free_5y_top1k', routed to synthetic_5y)
+        # 1. Run synthetic example first (requests scope_id='horizon_5y_top1k', routed to synthetic_horizon_5y)
         r_ex = tc.post(
             "/api/mining/runs",
             headers=h_alice,
-            json={"example": True, "scope_id": "free_5y_top1k"},
+            json={"example": True, "scope_id": "horizon_5y_top1k"},
         )
         assert r_ex.status_code == 202
         ex_meta = r_ex.json()["run"]
-        assert ex_meta["scope_id"] == "synthetic_5y"
+        assert ex_meta["scope_id"] == "synthetic_horizon_5y"
         ex_done = _wait_run(tc, ex_meta["run_id"], h_alice)
         assert ex_done["verdict"] == "survivor"
 
-        # Production scopes and registry_depth have ZERO rows after synthetic run!
-        for prod_scope in ("free_5y_top1k", "free_1y_top1k", "registry_depth"):
+        # Production horizon scopes and registry_depth have ZERO rows after synthetic run!
+        for prod_scope in ("horizon_5y_top1k", "horizon_10y_top1k", "horizon_25y_top1k", "registry_depth"):
             assert rt.engine_call(rt.ledger.stratum_epoch_stats, prod_scope, 1) is None
             n_prod, _ = rt.engine_call(rt.ledger.stratum_stats, prod_scope)
             assert n_prod == 0
-        assert rt.engine_call(rt.ledger.stratum_epoch_stats, "synthetic_5y", 1) is not None
+        assert rt.engine_call(rt.ledger.stratum_epoch_stats, "synthetic_horizon_5y", 1) is not None
         assert rt.engine_call(rt.ledger.stratum_epoch_stats, "synthetic_registry_depth", 1) is not None
 
-        # 2. Now run real warehouse pair -> freezes free_5y_top1k from warehouse panel
+        # 2. Now run real warehouse pair -> freezes horizon_5y_top1k from warehouse panel
         r_wh = tc.post(
             "/api/mining/runs",
             headers=h_alice,
             json={
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_wh.status_code == 202
         _wait_run(tc, r_wh.json()["run"]["run_id"], h_alice)
-        ep = rt.engine_call(rt.ledger.stratum_epoch_stats, "free_5y_top1k", 1)
+        ep = rt.engine_call(rt.ledger.stratum_epoch_stats, "horizon_5y_top1k", 1)
         assert ep is not None
         assert ep["n_eff_raw"] == rt.catalog._wh_m_screened
         assert ep["n_eff_raw"] == 10  # 5 clean symbols -> 10 pairs
@@ -592,7 +592,7 @@ def test_c3_uniform_cross_subspace_o1_sampling(tmp_path: Path):
     res0, pair0 = cat.resolve_slots(
         slot_a={"kind": "random", "subspace": "all"},
         slot_b={"kind": "random", "subspace": "technology"},
-        scope_id="free_5y_top1k",
+        scope_id="horizon_5y_top1k",
         formation=60,
         open_z=2.0,
         close_z=0.5,
@@ -615,7 +615,7 @@ def test_c3_uniform_cross_subspace_o1_sampling(tmp_path: Path):
         res, pair_in = cat.resolve_slots(
             slot_a={"kind": "random", "subspace": "all"},
             slot_b={"kind": "random", "subspace": "technology"},
-            scope_id="free_5y_top1k",
+            scope_id="horizon_5y_top1k",
             formation=60,
             open_z=2.0,
             close_z=0.5,
@@ -636,7 +636,7 @@ def test_c3_uniform_cross_subspace_o1_sampling(tmp_path: Path):
 
     # O(1) performance test on 1000 x 1000 pools (must complete far under 0.1s)
     cat._wh_symbols = [f"S{idx:04d}" for idx in range(1000)]
-    cat._pool_for_subspace = lambda sub: (
+    cat._pool_for_subspace = lambda sub, **_kw: (
         list(range(1000)) if sub == "all" else list(range(500))
     )
     cat._build_warehouse_pair_input = lambda i, j, **kw: None  # type: ignore[method-assign]
@@ -645,7 +645,7 @@ def test_c3_uniform_cross_subspace_o1_sampling(tmp_path: Path):
         res, _ = cat.resolve_slots(
             slot_a={"kind": "random", "subspace": "all"},
             slot_b={"kind": "random", "subspace": "technology"},
-            scope_id="free_5y_top1k",
+            scope_id="horizon_5y_top1k",
             formation=60,
             open_z=2.0,
             close_z=0.5,
@@ -764,8 +764,8 @@ def test_h3_delisted_trailing_nan_live_z_unavailable_and_o_formation(tmp_path: P
     for t in range(1, len(dates)):
         s[t] = 0.70 * s[t - 1] + 10.0 * e[t]
     _write_eod(wh_root, "AAPL", dates, 150.0 * np.exp(base))
-    # DELM is cointegrated for 1300 bars then delisted for trailing 300 bars
-    _write_eod(wh_root, "DELM", dates[:1300], 150.0 * np.exp(base[:1300] + s[:1300] / 100.0))
+    # DELM is cointegrated across discovery (through bar 1400 > holdout_start=1348) then delisted for trailing 200 bars
+    _write_eod(wh_root, "DELM", dates[:1400], 150.0 * np.exp(base[:1400] + s[:1400] / 100.0))
     _write_eod(wh_root, "MSFT", dates, 160.0 * np.exp(base + s / 100.0))
     assert pit_universe.main(["--warehouse", str(wh_root), "--n", "10", "--asof", asof]) == 0
 
@@ -806,7 +806,7 @@ def test_h3_delisted_trailing_nan_live_z_unavailable_and_o_formation(tmp_path: P
             json={
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "DELM"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r.status_code == 202
@@ -848,7 +848,7 @@ def test_h4_m2_m3_foreign_cache_oracle_draw_seed_and_post_guard_telemetry(
             json={
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_a.status_code == 202
@@ -862,7 +862,7 @@ def test_h4_m2_m3_foreign_cache_oracle_draw_seed_and_post_guard_telemetry(
             json={
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_b.status_code == 202
@@ -887,7 +887,7 @@ def test_h4_m2_m3_foreign_cache_oracle_draw_seed_and_post_guard_telemetry(
             json={
                 "slot_a": {"kind": "symbol", "value": "XOM"},
                 "slot_b": {"kind": "random", "subspace": "financials"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_anc.status_code == 202

@@ -537,21 +537,21 @@ def test_flag_off_upgrade_path_raises_decay_error(ledger, cards):
 # -- holdout: --holdout-bars locks the last N bars out of discovery ------------------
 
 def test_first_run_holdout_locks_last_bars_out_of_discovery(tmp_path):
-    root, uni_path = _make_warehouse(tmp_path)
+    root, uni_path = _make_warehouse(tmp_path, n_bars=1310)
     ledger = str(tmp_path / "ledger.db")
     meas_path = str(tmp_path / "meas.json")
     meas = fr.run_pairs(root, uni_path, ledger, max_pairs=6, formation=60, s2_B=50,
                         measurements_path=meas_path, max_universe=4,
                         holdout_bars=50)
-    # the warehouse has 250 bars; holdout = last 50, discovery = first 200
+    # the warehouse has 1310 bars; holdout = last 50, discovery = 1260
     assert meas["holdout_bars"] == 50
-    assert meas["holdout_start_bar"] == 200
-    assert meas["discovery_bars"] == 200
-    assert meas["window_bars"] == 250
+    assert meas["holdout_start_bar"] == 1260
+    assert meas["discovery_bars"] == 1260
+    assert meas["window_bars"] == 1310
     # holdout rows only for survivors; the structure is present + labeled
     for hr in meas["holdout_rows"]:
         assert hr["holdout_bars"] == 50
-        assert hr["holdout_start_bar"] == 200
+        assert hr["holdout_start_bar"] == 1260
         assert "never used for tuning" in hr["note"]
     # the skip-list key carries the holdout: a full-window re-run is a NEW trial
     from sift.registry import Ledger as L
@@ -564,7 +564,7 @@ def test_first_run_holdout_locks_last_bars_out_of_discovery(tmp_path):
 
 
 def test_first_run_holdout_zero_is_legacy_full_window(tmp_path):
-    root, uni_path = _make_warehouse(tmp_path)
+    root, uni_path = _make_warehouse(tmp_path, n_bars=1260)
     ledger = str(tmp_path / "ledger.db")
     meas_path = str(tmp_path / "meas.json")
     meas = fr.run_pairs(root, uni_path, ledger, max_pairs=6, formation=60, s2_B=50,
@@ -572,12 +572,12 @@ def test_first_run_holdout_zero_is_legacy_full_window(tmp_path):
                         holdout_bars=0)
     assert meas["holdout_bars"] == 0
     assert meas["holdout_start_bar"] is None
-    assert meas["discovery_bars"] == meas["window_bars"] == 250
+    assert meas["discovery_bars"] == meas["window_bars"] == 1260
     assert meas["holdout_rows"] == []
 
 
 def test_first_run_holdout_too_large_refused(tmp_path):
-    root, uni_path = _make_warehouse(tmp_path)
+    root, uni_path = _make_warehouse(tmp_path, n_bars=250)
     with pytest.raises(SystemExit):
         fr.run_pairs(root, uni_path, str(tmp_path / "l.db"), max_pairs=6,
                      formation=60, s2_B=50,

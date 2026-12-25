@@ -159,11 +159,11 @@ def test_null_window_still_fails_every_bar():
     assert meets_tier_bar(ws, "silver") is False
     assert meets_tier_bar(ws, "gold") is False             # p_perm 0.5 > 0.01
     assert meets_tier_bar(ws, "platinum") is False
-    # null t below every invariant hurdle (|t| < 0.75) with p passing
+    # null t below every invariant hurdle (|t| < 0.75) with p passing: fails Gold too (3b)
     ws2 = WindowStats(0, WINDOW_BARS, 0.999, 0.5, 0.001)
     assert meets_tier_bar(ws2, "silver") is False
     assert meets_tier_bar(ws2, "platinum") is False
-    assert meets_tier_bar(ws2, "gold") is True              # gold = p_perm only
+    assert meets_tier_bar(ws2, "gold") is False              # gold enforces Silver's Sharpe floor
     # a genuine pure-noise window (drawn, not forced): t below the 0.75 hurdle
     r_null2 = rng.normal(0, 0.01, WINDOW_BARS)
     t_null2 = gstats.t_stat_sharpe(r_null2)
@@ -229,10 +229,11 @@ def test_t_form_equivalent_to_annualized_sharpe_form():
 # ---------------------------------------------------------------------------
 
 def test_gold_bar_unchanged_p_perm_only():
-    """#170 N-independence kept: gold's live-window bar is still the raw
-    p_perm <= 0.01 line (no t, no DSR)."""
+    """Decision #4 (3b): gold requires Silver's live-window Sharpe floor
+    (|t_win| >= window_t_hurdle(3.0, t_win)) in addition to p_perm <= 0.01."""
     assert meets_tier_bar(WindowStats(0, 252, 0.0, 9.0, GOLD_P_PERM), "gold")
-    assert meets_tier_bar(WindowStats(0, 252, 0.999, 0.0, GOLD_P_PERM), "gold")
+    assert not meets_tier_bar(WindowStats(0, 252, 0.999, 0.0, GOLD_P_PERM), "gold")
+    assert meets_tier_bar(WindowStats(0, 252, 0.999, 0.75, GOLD_P_PERM), "gold")
     assert not meets_tier_bar(WindowStats(0, 252, 0.999, 9.0, 0.011), "gold")
     assert not meets_tier_bar(WindowStats(0, 252, 0.999, 9.0, None), "gold")
 

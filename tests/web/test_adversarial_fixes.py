@@ -339,7 +339,7 @@ def test_failed_run_sse_stream_terminates_cleanly(tmp_path: Path):
             user_id=uid,
             trial_id="trial-000001",
             candidate_id="example-pair-cointegrated",
-            scope_id="free_5y_top1k",
+            scope_id="horizon_5y_top1k",
             cached=False,
             status="failed",
             verdict="pending",
@@ -389,7 +389,7 @@ def test_gauntlet_integrity_s5_depth_frozen_epoch_holdout_and_delisted(tmp_path:
             json={
                 "slot_a": {"kind": "symbol", "value": "AAPL"},
                 "slot_b": {"kind": "symbol", "value": "MSFT"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r.status_code == 202
@@ -400,20 +400,30 @@ def test_gauntlet_integrity_s5_depth_frozen_epoch_holdout_and_delisted(tmp_path:
                 break
             time.sleep(0.05)
         assert snap["status"] == "completed"
-        # Because n_bars=1600 < 4032 (REGISTRY_DEPTH_BARS), S5 MUST NOT run!
+        # v4.4: 1600-bar warehouse supports 5Y (1260 + 252 holdout) but MUST
+        # fail closed on deeper horizons (10Y/15Y/25Y).
         s5 = next(s for s in snap["stages"] if s["stage"] == "s5")
         assert s5["status"] == "pending"
-        assert snap["survivor_class"] != "validated-green"
+        r_10y = tc.post(
+            "/api/mining/runs",
+            headers=h,
+            json={
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "MSFT"},
+                "scope_id": "horizon_10y_top1k",
+            },
+        )
+        assert r_10y.status_code == 400
 
         # Verify sift #59 admission epoch 1 was frozen with m_screened=6
-        ep = rt.engine_call(rt.ledger.stratum_epoch_stats, "free_5y_top1k", 1)
+        ep = rt.engine_call(rt.ledger.stratum_epoch_stats, "horizon_5y_top1k", 1)
         assert ep is not None
         assert ep["n_eff_raw"] == 6
         assert ep["method"] == "a3_avg_corr"
 
 
 def test_warehouse_refuses_silent_scope_shrink(tmp_path: Path):
-    """Med finding: a 400-bar warehouse MUST refuse free_5y_top1k (1260 bars)
+    """Med finding: a 400-bar warehouse MUST refuse horizon_5y_top1k (1260 bars)
     instead of silently shrinking the window under a false scope label."""
     wh_tiny = tmp_path / "wh_tiny"
     _seed_warehouse(wh_tiny, n_bars=400)
@@ -433,8 +443,8 @@ def test_warehouse_refuses_silent_scope_shrink(tmp_path: Path):
             json={
                 "slot_a": {"kind": "random", "subspace": "all"},
                 "slot_b": {"kind": "random", "subspace": "all"},
-                "scope_id": "free_5y_top1k",
+                "scope_id": "horizon_5y_top1k",
             },
         )
         assert r_5y.status_code == 400
-        assert REGISTRY_DEPTH_BARS == 4032
+        assert REGISTRY_DEPTH_BARS == 6300

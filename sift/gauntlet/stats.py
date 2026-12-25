@@ -526,8 +526,8 @@ def sharpe_ratio(returns: np.ndarray, bars_per_year: int = 252) -> float:
     """Annualized Sharpe from per-bar returns (rf = 0, per the design doc's
     per-bar SR convention; risk-free is folded into the cost model)."""
     r = np.asarray(returns, float)
-    sd = r.std(ddof=1)
-    if sd == 0:
+    sd = float(r.std(ddof=1))
+    if sd <= 1e-12:
         return 0.0
     return float(r.mean() / sd * math.sqrt(bars_per_year))
 
@@ -543,8 +543,8 @@ def t_stat_sharpe(returns: np.ndarray) -> float:
     n = r.size
     if n < 2:
         return 0.0
-    sd = r.std(ddof=1)
-    if sd == 0:
+    sd = float(r.std(ddof=1))
+    if sd <= 1e-12:
         return 0.0
     return float(r.mean() / (sd / math.sqrt(n)))
 
@@ -606,6 +606,64 @@ def effective_sample_size(returns: np.ndarray, lag: int | None = None) -> float:
     series (#12). Degenerate series (T < 2 or S <= 0) -> 0.0."""
     out = t_stat_sharpe_hac(returns, lag=lag)
     return out["t_eff"]
+
+
+def sharpe_t_nonnormal_hac(returns: np.ndarray, lag: int | None = None) -> dict:
+    """Non-normal (Lo 2002 / Mertens) + one-sided HAC Sharpe t-statistic.
+
+    Guards against fat-tailed / positively-autocorrelated flukes while
+    never inflating |t| above IID under negative autocorrelation:
+      nn_var_factor  = max(1.0, 1 - skew*sr_bar + (kurt - 1)*sr_bar^2/4)
+      hac_var_factor = max(1.0, S / gamma0)
+      t_robust       = t_iid / sqrt(nn_var_factor * hac_var_factor)
+    """
+    r = np.asarray(returns, float)
+    T = r.size
+    if r.ndim != 1 or T < 2 or not np.all(np.isfinite(r)):
+        return {
+            "t_robust": 0.0, "t_iid": 0.0, "t_hac": 0.0, "lag": 0,
+            "nn_var_factor": 1.0, "hac_var_factor": 1.0,
+            "total_var_factor": 1.0, "t_eff_hac": 0.0, "t_eff": 0.0,
+        }
+    sd = float(r.std(ddof=1))
+    if sd <= 0.0:
+        return {
+            "t_robust": 0.0, "t_iid": 0.0, "t_hac": 0.0, "lag": 0,
+            "nn_var_factor": 1.0, "hac_var_factor": 1.0,
+            "total_var_factor": 1.0, "t_eff_hac": 0.0, "t_eff": 0.0,
+        }
+    sr_bar = float(r.mean()) / sd
+    t_iid = sr_bar * math.sqrt(T)
+    L = nw_lag(T) if lag is None else max(1, min(int(lag), T - 1))
+    g0, S = _hac_long_run_var(r, L)
+    if g0 <= 0.0 or S <= 0.0:
+        return {
+            "t_robust": 0.0, "t_iid": float(t_iid), "t_hac": 0.0, "lag": L,
+            "nn_var_factor": 1.0, "hac_var_factor": math.inf,
+            "total_var_factor": math.inf, "t_eff_hac": 0.0, "t_eff": 0.0,
+        }
+    t_hac = float(r.mean() / math.sqrt(S / T))
+    hac_var_factor = max(1.0, float(S / g0))
+    t_eff_hac = min(float(T * g0 / S), float(T))
+    skew, kurt = skew_kurt(r)
+    nn_var_factor = max(
+        1.0,
+        1.0 - skew * sr_bar + (kurt - 1.0) * (sr_bar ** 2) / 4.0,
+    )
+    total_var_factor = float(nn_var_factor * hac_var_factor)
+    t_robust = float(t_iid / math.sqrt(total_var_factor))
+    t_eff = float(T) / total_var_factor
+    return {
+        "t_robust": t_robust,
+        "t_iid": float(t_iid),
+        "t_hac": t_hac,
+        "lag": L,
+        "nn_var_factor": float(nn_var_factor),
+        "hac_var_factor": float(hac_var_factor),
+        "total_var_factor": total_var_factor,
+        "t_eff_hac": float(t_eff_hac),
+        "t_eff": float(t_eff),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -1027,3 +1085,60 @@ def cscv_pbo(
     if not combos:
         return None
     return float(np.mean(np.array(combos) >= 0.0))
+
+
+def subwindow_consistency(
+    net_returns: np.ndarray,
+    *,
+    n_blocks: int = cfg.SUBWINDOW_BLOCKS,
+    min_pos_silver: int = cfg.SUBWINDOW_MIN_POS_SILVER,
+    max_share_silver: float = cfg.SUBWINDOW_MAX_SHARE_SILVER,
+    min_pos_platinum: int = cfg.SUBWINDOW_MIN_POS_PLATINUM,
+    max_share_platinum: float = cfg.SUBWINDOW_MAX_SHARE_PLATINUM,
+) -> dict:
+    """v4.4 §3.2 anti-fluke sub-window consistency gate.
+
+    Partitions finite `net_returns` into `n_blocks` (default 5) contiguous
+    equal blocks (`5x1y`, `5x2y`, `5x3y`, `5x5y` across the four canonical
+    horizons). Computes:
+      - `n_positive`: number of blocks with strictly positive cumulative net return
+      - `max_positive_share`: max_k max(R_k, 0) / sum_k max(R_k, 0) (1.0 if <= 0)
+      - `silver_ok`:   n_positive >= 3 AND max_positive_share <= 0.60
+      - `platinum_ok`: n_positive >= 4 AND max_positive_share <= 0.50
+
+    Fails closed when fewer than `n_blocks * 2` finite bars are supplied.
+    """
+    raw = np.asarray(net_returns, float)
+    k = int(n_blocks)
+    if raw.ndim != 1 or k < 1 or raw.size < k * 2 or not np.all(np.isfinite(raw)):
+        return {
+            "n_blocks": k,
+            "n_positive": 0,
+            "max_positive_share": 1.0,
+            "block_returns": [],
+            "silver_ok": False,
+            "platinum_ok": False,
+        }
+    r = raw
+    b = r.size // k
+    trimmed = r[r.size - b * k:]
+    block_rets = trimmed.reshape(k, b).sum(axis=1)
+    n_pos = int(np.sum(block_rets > 0.0))
+    pos_only = np.maximum(block_rets, 0.0)
+    pos_sum = float(pos_only.sum())
+    max_share = float(pos_only.max() / pos_sum) if pos_sum > 0.0 else 1.0
+    total_positive = float(block_rets.sum()) > 0.0
+    silver_ok = bool(
+        total_positive and n_pos >= min_pos_silver and max_share <= max_share_silver
+    )
+    platinum_ok = bool(
+        total_positive and n_pos >= min_pos_platinum and max_share <= max_share_platinum
+    )
+    return {
+        "n_blocks": k,
+        "n_positive": n_pos,
+        "max_positive_share": max_share,
+        "block_returns": [float(x) for x in block_rets],
+        "silver_ok": silver_ok,
+        "platinum_ok": platinum_ok,
+    }
