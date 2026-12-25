@@ -21,6 +21,14 @@
     while (el && el.firstChild) { el.removeChild(el.firstChild); }
   }
 
+  function renderEmptyState(container, title, body, cue) {
+    var box = mk("div", { className: "empty-state", role: "status" });
+    box.appendChild(mk("p", { className: "empty-state-title" }, title));
+    box.appendChild(mk("p", { className: "empty-state-body" }, body));
+    if (cue) box.appendChild(mk("p", { className: "empty-state-cue" }, cue));
+    container.appendChild(box);
+  }
+
   function mk(tag, attrs, text) {
     var el = document.createElement(tag);
     if (attrs) {
@@ -177,7 +185,7 @@
     var right = mk("div", { id: "decks-face-panel" });
     var emptyCard = mk("div", { className: "panel-box" });
     emptyCard.appendChild(mk("p", { className: "eyebrow" }, "Server-rendered deck face & S6 telemetry"));
-    emptyCard.appendChild(mk("h3", { style: "margin-top:6px" }, "Select a deck to inspect"));
+    emptyCard.appendChild(mk("h3", { className: "heading-gap" }, "Select a deck to inspect"));
     emptyCard.appendChild(mk("p", { className: "fine-print serif" }, "Ranked deck faces display server-checked evidence labels, effective overlap horizon, and S6 telemetry only."));
     right.appendChild(emptyCard);
     grid.appendChild(right);
@@ -257,7 +265,12 @@
 
     var cards = state.cards || [];
     if (!cards.length) {
-      wrap.appendChild(mk("p", { className: "fine-print" }, "No owned cards yet. Run the gauntlet first."));
+      renderEmptyState(
+        wrap,
+        "No eligible cards yet",
+        "With a roughly 99.94% empirical kill rate, building a pool requires repeated pre-registered runs. At most one card per opaque connection group key can enter a deck.",
+        "Next step: run candidates in Guided First Run & Mining to accumulate surviving cards."
+      );
       if (hint) hint.textContent = "";
       return;
     }
@@ -322,7 +335,12 @@
     if (!wrap) return;
     clearEl(wrap);
     if (!state.decks.length) {
-      wrap.appendChild(mk("p", { className: "fine-print" }, "No decks registered yet."));
+      renderEmptyState(
+        wrap,
+        "No ranked or custom decks registered",
+        "Ranked S6 decks require k ≥ 5 eligible cards in the selected bucket and stay empty until that threshold is met.",
+        "Next step: check eligible counts above, then register a ranked bucket (at k ≥ 5) or a custom sandbox deck."
+      );
       return;
     }
 

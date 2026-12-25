@@ -12,6 +12,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230A0C12'/%3E%3Cpath d='M8 22 L16 9 L24 22' stroke='%237FB4C9' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='22' r='2.4' fill='%239BC53D'/%3E%3C/svg%3E">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="site-header">
     <div class="wrap nav-row">
       <a class="brand" href="/" aria-label="SIFT home">
@@ -25,21 +26,21 @@
     </div>
   </header>
 
-  <main class="beta-main">
+  <main id="main-content" class="beta-main">
     <div class="wrap">
       <!-- ==================== AUTH VIEW (INVITE-ONLY) ==================== -->
-      <section id="auth-view" class="wrap-narrow" style="margin: 0 auto;">
-        <p class="eyebrow">Limited Invited Beta · n ≈ 10–30 · Free · No Money Changes Hands</p>
-        <h1 style="margin-top: 8px;">Invited Beta Access</h1>
+      <section id="auth-view" class="wrap-narrow mx-auto">
+        <p class="hero-meta">Limited Invited Beta · n ≈ 10–30 · Free · No Money Changes Hands</p>
+        <h1 class="heading-hero">Invited Beta Access</h1>
         <p class="onboarding-statement" id="auth-onboarding-statement">Loading onboarding copy…</p>
         <p class="fine-print serif" id="auth-candidates-line"></p>
 
-        <div class="tab-row" style="margin-top: 20px;">
-          <button type="button" class="tab-btn active" data-auth-tab="signup">Redeem invite code</button>
-          <button type="button" class="tab-btn" data-auth-tab="login">Sign in</button>
+        <div class="tab-row tab-row-spaced" role="tablist" aria-label="Beta access mode">
+          <button type="button" class="tab-btn active" role="tab" id="auth-tab-signup" aria-selected="true" aria-controls="signup-form" data-auth-tab="signup">Redeem invite code</button>
+          <button type="button" class="tab-btn" role="tab" id="auth-tab-login" aria-selected="false" aria-controls="login-form" data-auth-tab="login">Sign in</button>
         </div>
 
-        <form id="signup-form" class="panel-box" novalidate>
+        <form id="signup-form" class="panel-box" role="tabpanel" aria-labelledby="auth-tab-signup" novalidate>
           <div class="field-group">
             <label class="field-label" for="su-invite">Invite code</label>
             <input class="input mono" id="su-invite" name="invite_code" placeholder="SIFT-XXXXXX-XXXXXX" autocomplete="off" required>
@@ -57,13 +58,13 @@
             <span id="auth-tos-text">Loading day-one terms…</span>
           </label>
           <p class="fine-print" id="auth-privacy-note"></p>
-          <div style="margin-top: 16px;">
+          <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="su-submit">Create beta account</button>
           </div>
           <p class="form-msg" id="su-msg" role="status" aria-live="polite"></p>
         </form>
 
-        <form id="login-form" class="panel-box hidden" novalidate>
+        <form id="login-form" class="panel-box hidden" role="tabpanel" aria-labelledby="auth-tab-login" novalidate>
           <div class="field-group">
             <label class="field-label" for="li-email">Email</label>
             <input class="input" type="email" id="li-email" name="email" autocomplete="email" required>
@@ -72,7 +73,7 @@
             <label class="field-label" for="li-password">Password</label>
             <input class="input" type="password" id="li-password" name="password" autocomplete="current-password" required>
           </div>
-          <div style="margin-top: 16px;">
+          <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="li-submit">Sign in</button>
           </div>
           <p class="form-msg" id="li-msg" role="status" aria-live="polite"></p>
@@ -81,13 +82,13 @@
 
       <!-- ==================== AUTHENTICATED WORKSPACE ==================== -->
       <section id="app-view" class="hidden">
-        <div class="row" style="margin-bottom: 18px;">
+        <div class="row status-bar">
           <div>
             <span class="eyebrow">Anonymous Beta ID</span>
-            <div class="mono" id="user-id-display" style="font-size: 0.92rem;"></div>
+            <div class="mono user-id-value" id="user-id-display"></div>
           </div>
-          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-            <label class="tos-row" style="margin: 0;" for="kill-rate-toggle">
+          <div class="cluster-md">
+            <label class="tos-row m-0" for="kill-rate-toggle">
               <input type="checkbox" id="kill-rate-toggle">
               <span>Show my kill-rate badge</span>
             </label>
@@ -95,22 +96,22 @@
           </div>
         </div>
 
-        <div class="tab-row">
-          <button type="button" class="tab-btn active" data-app-tab="mine">Guided First Run &amp; Mining</button>
-          <button type="button" class="tab-btn" data-app-tab="trials">Trial History</button>
-          <button type="button" class="tab-btn" data-app-tab="vault">Vault &amp; Card Faces</button>
-          <button type="button" class="tab-btn" data-app-tab="decks">Decks &amp; S6 Portfolios</button>
+        <div class="tab-row" role="tablist" aria-label="Beta workspace sections">
+          <button type="button" class="tab-btn active" role="tab" id="app-tab-mine" aria-selected="true" aria-controls="tab-mine" data-app-tab="mine">Guided First Run &amp; Mining</button>
+          <button type="button" class="tab-btn" role="tab" id="app-tab-trials" aria-selected="false" aria-controls="tab-trials" data-app-tab="trials">Trial History</button>
+          <button type="button" class="tab-btn" role="tab" id="app-tab-vault" aria-selected="false" aria-controls="tab-vault" data-app-tab="vault">Vault &amp; Card Faces</button>
+          <button type="button" class="tab-btn" role="tab" id="app-tab-decks" aria-selected="false" aria-controls="tab-decks" data-app-tab="decks">Decks &amp; S6 Portfolios</button>
         </div>
 
         <!-- ---- TAB 1: UNIFIED SLOT BUILDER & MINING ---- -->
-        <div id="tab-mine">
+        <div id="tab-mine" role="tabpanel" aria-labelledby="app-tab-mine">
           <div class="dash-grid">
             <div class="panel-box">
               <p class="eyebrow">Server-side gauntlet · Multi-horizon (5Y / 10Y / 15Y / 25Y)</p>
-              <h2 style="margin-top: 6px;">Hypothesis &amp; Mining Builder</h2>
-              <p class="serif" style="color: var(--ink-dim); font-size: 0.95rem;" id="mine-candidates-line"></p>
+              <h2 class="heading-gap">Hypothesis &amp; Mining Builder</h2>
+              <p class="serif text-dim text-md" id="mine-candidates-line"></p>
 
-              <div style="margin-bottom: 12px;">
+              <div class="mb-sm">
                 <label class="field-label" for="family-select">Strategy Family</label>
                 <select class="input" id="family-select">
                   <option value="pairs">Pairs (A ↔ B · mean-reversion)</option>
@@ -134,9 +135,9 @@
               <div class="mode-readout" id="slot-mode-readout">
                 <div class="mode-readout-head">
                   <span class="pill inf" id="slot-mode-pill">Uniform Random (? ↔ ?)</span>
-                  <span class="mono fine-print" style="margin: 0;" id="slot-subspace-meta"></span>
+                  <span class="mono fine-print m-0" id="slot-subspace-meta"></span>
                 </div>
-                <p class="fine-print serif" style="margin: 0;" id="slot-mode-summary">
+                <p class="fine-print serif m-0" id="slot-mode-summary">
                   Mode derives automatically from Slot A and Slot B with zero hidden pre-screening. Runs S0–S4 with in-horizon CSCV PBO and sub-window consistency.
                 </p>
               </div>
@@ -164,7 +165,7 @@
                 </div>
               </div>
 
-              <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px;">
+              <div class="action-group">
                 <button type="button" class="btn btn-primary" id="run-gauntlet-btn">Run server-side gauntlet</button>
                 <button type="button" class="btn btn-brass" id="run-example-btn">One-click guided example (synthetic)</button>
               </div>
@@ -173,7 +174,7 @@
 
             <div class="panel-box">
               <p class="eyebrow">Three-segment ceremony · Live SSE stream</p>
-              <h3 style="margin-top: 6px;">Gauntlet Progress</h3>
+              <h3 class="heading-gap">Gauntlet Progress</h3>
               <p class="fine-print mono" id="run-meta-line">No active run yet.</p>
 
               <div class="ceremony-bar">
@@ -191,12 +192,12 @@
               </div>
 
               <div id="live-verdict" class="verdict-box hidden">
-                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px;">
+                <div class="cluster mb-sm">
                   <span class="pill" id="live-verdict-pill"></span>
-                  <span class="mono" style="font-size: 0.8rem; color: var(--ink-dim);" id="live-trial-id"></span>
+                  <span class="mono text-xs text-dim" id="live-trial-id"></span>
                 </div>
-                <p class="serif" id="live-verdict-copy" style="margin: 0 0 12px;"></p>
-                <div id="live-verdict-actions" style="display: flex; gap: 8px; flex-wrap: wrap;"></div>
+                <p class="serif verdict-copy" id="live-verdict-copy"></p>
+                <div id="live-verdict-actions" class="verdict-actions"></div>
               </div>
               <div id="live-private-spec-panel"></div>
             </div>
@@ -204,12 +205,12 @@
         </div>
 
         <!-- ---- TAB 2: TRIAL HISTORY ---- -->
-        <div id="tab-trials" class="hidden">
+        <div id="tab-trials" class="hidden" role="tabpanel" aria-labelledby="app-tab-trials">
           <div class="panel-box">
-            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;">
+            <div class="cluster-between mb-sm">
               <div>
                 <p class="eyebrow">Append-only ledger · Scope-stratified · Zero tickers in trial list</p>
-                <h2 style="margin: 4px 0 0;">Your Trial History</h2>
+                <h2 class="heading-tight">Your Trial History</h2>
               </div>
               <button type="button" class="btn btn-ghost btn-sm" id="refresh-trials-btn">Refresh</button>
             </div>
@@ -219,26 +220,26 @@
         </div>
 
         <!-- ---- TAB 3: VAULT & CARD FACES ---- -->
-        <div id="tab-vault" class="hidden">
+        <div id="tab-vault" class="hidden" role="tabpanel" aria-labelledby="app-tab-vault">
           <div class="dash-grid">
             <div class="panel-box">
-              <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+              <div class="cluster-between">
                 <div>
                   <p class="eyebrow">Non-transferable custody · FIFO ghosts</p>
-                  <h2 style="margin: 4px 0 0;">Vault &amp; Saved Connections</h2>
+                  <h2 class="heading-tight">Vault &amp; Saved Connections</h2>
                 </div>
                 <button type="button" class="btn btn-ghost btn-sm" id="refresh-vault-btn">Refresh</button>
               </div>
               <p class="fine-print mono" id="vault-capacity-line"></p>
 
-              <h3 style="margin-top: 16px;">Active Vault</h3>
+              <h3 class="mt-md">Active Vault</h3>
               <div class="rows" id="vault-list"></div>
 
-              <h3 style="margin-top: 18px;">Saved Connections</h3>
+              <h3 class="mt-lg">Saved Connections</h3>
               <p class="fine-print serif" id="vault-hit-hint"></p>
               <div class="rows" id="connections-list"></div>
 
-              <h3 style="margin-top: 18px;">Personal Archive</h3>
+              <h3 class="mt-lg">Personal Archive</h3>
               <div class="rows" id="archive-list"></div>
             </div>
 
@@ -246,9 +247,9 @@
               <div id="card-face-panel">
                 <div class="panel-box">
                   <p class="eyebrow">Server-rendered anonymized face</p>
-                  <h3 style="margin-top: 6px;">Select a card to inspect</h3>
-                  <p class="serif" style="color: var(--ink-dim); font-size: 0.92rem;">
-                    Every shareable card face is rendered server-side from ledger stage rows only — never raw tickers, never direction, never P&amp;L. Your private owner-only spec is revealed separately on demand.
+                  <h3 class="heading-gap">Select a card to inspect</h3>
+                  <p class="serif text-dim text-sm">
+                    Every shareable card face is rendered server-side from ledger stage rows only: never raw tickers, never direction, never P&amp;L. Your private owner-only spec is revealed separately on demand.
                   </p>
                 </div>
               </div>
@@ -258,7 +259,7 @@
         </div>
 
         <!-- ---- TAB 4: MULTI-HORIZON DECKS & S6 ---- -->
-        <div id="tab-decks" class="hidden"></div>
+        <div id="tab-decks" class="hidden" role="tabpanel" aria-labelledby="app-tab-decks"></div>
       </section>
     </div>
   </main>

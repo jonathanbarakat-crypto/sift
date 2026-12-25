@@ -50,6 +50,14 @@
     while (el && el.firstChild) { el.removeChild(el.firstChild); }
   }
 
+  function renderEmptyState(container, title, body, cue) {
+    var box = mk("div", { className: "empty-state", role: "status" });
+    box.appendChild(mk("p", { className: "empty-state-title" }, title));
+    box.appendChild(mk("p", { className: "empty-state-body" }, body));
+    if (cue) box.appendChild(mk("p", { className: "empty-state-cue" }, cue));
+    container.appendChild(box);
+  }
+
   function mk(tag, attrs, text) {
     var el = document.createElement(tag);
     if (attrs) {
@@ -142,7 +150,9 @@
     btn.addEventListener("click", function () {
       var tab = btn.getAttribute("data-auth-tab");
       document.querySelectorAll("[data-auth-tab]").forEach(function (b) {
-        b.classList.toggle("active", b === btn);
+        var active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
       });
       $("signup-form").classList.toggle("hidden", tab !== "signup");
       $("login-form").classList.toggle("hidden", tab !== "login");
@@ -153,7 +163,9 @@
     btn.addEventListener("click", function () {
       var tab = btn.getAttribute("data-app-tab");
       document.querySelectorAll("[data-app-tab]").forEach(function (b) {
-        b.classList.toggle("active", b === btn);
+        var active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
       });
       clearAllPrivatePanels();
       $("tab-mine").classList.toggle("hidden", tab !== "mine");
@@ -163,6 +175,24 @@
       if (tab === "trials") loadTrials();
       if (tab === "vault") loadVault();
       if (tab === "decks") emit("sift:tab-decks");
+    });
+  });
+
+  document.querySelectorAll('[role="tablist"]').forEach(function (list) {
+    list.addEventListener("keydown", function (ev) {
+      var tabs = Array.prototype.slice.call(list.querySelectorAll('[role="tab"]'));
+      var idx = tabs.indexOf(document.activeElement);
+      if (idx === -1) return;
+      var next = -1;
+      if (ev.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = tabs.length - 1;
+      if (next !== -1) {
+        ev.preventDefault();
+        tabs[next].focus();
+        tabs[next].click();
+      }
     });
   });
 
@@ -831,7 +861,12 @@
       clearEl(list);
       var trials = r.data.trials || [];
       if (!trials.length) {
-        list.appendChild(mk("p", { className: "fine-print serif" }, "No registered trials yet. Configure Slot A and Slot B or run the guided example."));
+        renderEmptyState(
+          list,
+          "No trials recorded yet",
+          "Across pre-registered runs, roughly 99.94% of candidates are killed before minting. Every attempt, pass or kill, is logged here by isolated scope.",
+          "Next step: open Guided First Run & Mining to configure Slot A and Slot B, or run the synthetic example."
+        );
         return;
       }
       trials.forEach(function (t) {
@@ -908,19 +943,40 @@
       var vList = $("vault-list");
       clearEl(vList);
       var vaultCards = (r.data.vault || []).concat(r.data.unassigned || []);
-      if (!vaultCards.length) vList.appendChild(mk("p", { className: "fine-print serif" }, "No cards in your vault yet."));
+      if (!vaultCards.length) {
+        renderEmptyState(
+          vList,
+          "No surviving cards in your vault",
+          "With a roughly 99.94% empirical kill rate, an empty vault is the expected baseline rather than an error.",
+          "Next step: run a pre-registered trial in Guided First Run & Mining; any survivor mints here automatically."
+        );
+      }
       vaultCards.forEach(function (c) { vList.appendChild(renderCardRow(c, c.vault_state)); });
 
       var aList = $("archive-list");
       clearEl(aList);
       var arch = r.data.archive || [];
-      if (!arch.length) aList.appendChild(mk("p", { className: "fine-print serif" }, "Archive is empty. Discarded cards stay here and in the aggregate pool — never destroyed."));
+      if (!arch.length) {
+        renderEmptyState(
+          aList,
+          "Archive is empty",
+          "Discarded cards stay here and in the aggregate pool. Nothing is deleted from the ledger.",
+          "Next step: use Discard to archive on an active vault card when you want to free a slot."
+        );
+      }
       arch.forEach(function (c) { aList.appendChild(renderCardRow(c, "archive")); });
 
       var cList = $("connections-list");
       clearEl(cList);
       var conns = r.data.connections || [];
-      if (!conns.length) cList.appendChild(mk("p", { className: "fine-print serif" }, "No saved connections yet. Save any surviving card to monitor it."));
+      if (!conns.length) {
+        renderEmptyState(
+          cList,
+          "No saved connections monitored",
+          "Only cards that survive the pre-registered gauntlet can be saved for live signal monitoring.",
+          "Next step: inspect a surviving card face and select Save connection."
+        );
+      }
       conns.forEach(function (cn) {
         var row = mk("div", { className: "row" });
         var left = mk("div", {});

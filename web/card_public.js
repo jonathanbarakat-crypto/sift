@@ -47,9 +47,9 @@
     clearEl(root);
     var box = mk("div", { className: "panel-box" });
     box.appendChild(mk("p", { className: "eyebrow" }, "Public Card Face"));
-    box.appendChild(mk("h2", { style: "margin-top:6px" }, "Card unavailable"));
+    box.appendChild(mk("h2", { className: "heading-gap" }, "Card unavailable"));
     box.appendChild(mk("p", { className: "form-msg err" }, msg));
-    var actions = mk("div", { style: "margin-top:16px" });
+    var actions = mk("div", { className: "form-actions" });
     actions.appendChild(mk("a", { className: "btn btn-ghost btn-sm", href: "/" }, "Back to SIFT"));
     box.appendChild(actions);
     root.appendChild(box);
@@ -69,12 +69,12 @@
       bandTitle += " · ghost #" + f.ghost_no;
     }
     band.appendChild(mk("span", {}, bandTitle));
-    var bandRight = mk("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" });
+    var bandRight = mk("div", { className: "cluster" });
     if (f.horizon_badge) {
       bandRight.appendChild(mk("span", { className: "pill inf" }, f.horizon_badge + " horizon"));
     }
     if (f.survivor_class) {
-      bandRight.appendChild(mk("span", { className: "mono", style: "font-size:0.75rem" }, f.survivor_class));
+      bandRight.appendChild(mk("span", { className: "mono text-xs" }, f.survivor_class));
     }
     band.appendChild(bandRight);
     card.appendChild(band);
@@ -83,21 +83,20 @@
     body.appendChild(
       mk(
         "div",
-        { className: "mono fine-print", style: "margin:0 0 6px" },
+        { className: "mono fine-print meta-line" },
         (f.card_id || "") + " · " + (f.family || "") + " · " + (f.scope_id || "")
       )
     );
     if (f.history_status_label) {
       body.appendChild(
-        mk("div", { className: "mono fine-print", style: "margin:0 0 12px" }, "Depth: " + f.history_status_label)
+        mk("div", { className: "mono fine-print meta-line-lg" }, "Depth: " + f.history_status_label)
       );
     }
 
     var img = mk("img", {
-      className: "card-png",
+      className: "card-png card-face-img",
       src: pngUrl,
-      alt: "Anonymized SIFT card face",
-      style: "max-width:480px;margin:12px auto 16px"
+      alt: "Anonymized SIFT card face"
     });
     body.appendChild(img);
 
@@ -122,7 +121,7 @@
     body.appendChild(stagesWrap);
 
     if (f.explainer) {
-      body.appendChild(mk("p", { className: "explainer", style: "margin-top:14px" }, f.explainer));
+      body.appendChild(mk("p", { className: "explainer mt-md" }, f.explainer));
     }
 
     if (f.gauge && f.gauge.band) {
@@ -137,15 +136,15 @@
 
     if (f.health && f.health.phrase) {
       body.appendChild(
-        mk("p", { style: "margin:14px 0 6px;color:var(--ink)" }, "Health: " + f.health.phrase)
+        mk("p", { className: "health-line" }, "Health: " + f.health.phrase)
       );
     }
 
     if (f.disclaimer) {
-      body.appendChild(mk("p", { className: "fine-print", style: "margin-top:16px" }, f.disclaimer));
+      body.appendChild(mk("p", { className: "fine-print form-actions" }, f.disclaimer));
     }
 
-    var links = mk("div", { style: "display:flex;gap:10px;flex-wrap:wrap;margin-top:18px" });
+    var links = mk("div", { className: "action-group mt-lg" });
     links.appendChild(mk("a", { className: "btn btn-primary btn-sm", href: pngUrl }, "Open PNG image"));
     links.appendChild(mk("a", { className: "btn btn-ghost btn-sm", href: "/" }, "Back to SIFT"));
     body.appendChild(links);

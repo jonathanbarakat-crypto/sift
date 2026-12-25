@@ -18,6 +18,15 @@
     }
   }
 
+  function renderEmptyState(container, title, cue) {
+    var box = mk("div", { className: "empty-state empty-state-compact", role: "status" });
+    box.appendChild(mk("p", { className: "empty-state-body" }, title));
+    if (cue) {
+      box.appendChild(mk("p", { className: "empty-state-cue" }, cue));
+    }
+    container.appendChild(box);
+  }
+
   function mk(tag, attrs, text) {
     var el = document.createElement(tag);
     if (attrs) {
@@ -112,7 +121,7 @@
     var shareFull = window.location.origin + sharePath;
     var pngHref = "/api/cards/" + encodeURIComponent(cardId) + "/face.png?scale=2";
 
-    var wrap = mk("div", { className: "panel-box", style: "margin-top:14px" });
+    var wrap = mk("div", { className: "panel-box card-actions-panel" });
     wrap.appendChild(mk("p", { className: "eyebrow" }, "Share, export & signal delivery"));
 
     // --- Export & copy link ---
@@ -150,7 +159,7 @@
     wrap.appendChild(exportMsg);
 
     // --- Share-for-capacity ---
-    var shareBox = mk("div", { style: "border-top:1px solid var(--line);padding-top:14px;margin-top:12px" });
+    var shareBox = mk("div", { className: "panel-divider" });
     var ss = widgetState.shareStatus || { share_slots: 0, max_share_slots: 5, attribution_tag: "#SIFT" };
     shareBox.appendChild(mk("h3", {}, "Share-for-capacity"));
     shareBox.appendChild(
@@ -208,13 +217,13 @@
 
     // --- Per-card notification channel ---
     var pref = findPrefForCard(cardId);
-    var chanBox = mk("div", { style: "border-top:1px solid var(--line);padding-top:14px;margin-top:14px" });
+    var chanBox = mk("div", { className: "panel-divider" });
     chanBox.appendChild(mk("h3", {}, "Signal notification channel"));
     var chanForm = mk("form", { className: "config-grid" });
 
     var chanField = mk("div");
-    chanField.appendChild(mk("label", { className: "field-label" }, "Channel"));
-    var chanSelect = mk("select", { className: "input mono", "aria-label": "Notification channel" });
+    chanField.appendChild(mk("label", { className: "field-label", for: "notify-channel-select" }, "Channel"));
+    var chanSelect = mk("select", { id: "notify-channel-select", className: "input mono" });
     ["email", "rss", "api"].forEach(function (ch) {
       var opt = mk("option", { value: ch }, ch);
       if (pref.channel === ch) {
@@ -226,8 +235,9 @@
     chanForm.appendChild(chanField);
 
     var qsField = mk("div");
-    qsField.appendChild(mk("label", { className: "field-label" }, "Quiet start (UTC sec)"));
+    qsField.appendChild(mk("label", { className: "field-label", for: "notify-quiet-start" }, "Quiet start (UTC sec)"));
     var qsInput = mk("input", {
+      id: "notify-quiet-start",
       className: "input mono",
       type: "number",
       min: "0",
@@ -239,8 +249,9 @@
     chanForm.appendChild(qsField);
 
     var qeField = mk("div");
-    qeField.appendChild(mk("label", { className: "field-label" }, "Quiet end (UTC sec)"));
+    qeField.appendChild(mk("label", { className: "field-label", for: "notify-quiet-end" }, "Quiet end (UTC sec)"));
     var qeInput = mk("input", {
+      id: "notify-quiet-end",
       className: "input mono",
       type: "number",
       min: "0",
@@ -251,7 +262,7 @@
     qeField.appendChild(qeInput);
     chanForm.appendChild(qeField);
 
-    var chanBtnWrap = mk("div", { style: "display:flex;align-items:flex-end" });
+    var chanBtnWrap = mk("div", { className: "cluster-end" });
     chanBtnWrap.appendChild(mk("button", { type: "submit", className: "btn btn-primary btn-sm" }, "Save channel"));
     chanForm.appendChild(chanBtnWrap);
 
@@ -277,9 +288,9 @@
     wrap.appendChild(chanBox);
 
     // --- RSS tokens ---
-    var rssBox = mk("div", { style: "border-top:1px solid var(--line);padding-top:14px;margin-top:14px" });
-    var rssHead = mk("div", { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap" });
-    rssHead.appendChild(mk("h3", { style: "margin:0" }, "RSS feeds"));
+    var rssBox = mk("div", { className: "panel-divider" });
+    var rssHead = mk("div", { className: "cluster-between" });
+    rssHead.appendChild(mk("h3", { className: "m-0" }, "RSS feeds"));
     var issueBtn = mk("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Issue RSS token");
     var rssMsg = mk("p", { className: "form-msg", role: "status", "aria-live": "polite" });
     issueBtn.addEventListener("click", function () {
@@ -294,14 +305,14 @@
     });
     rssHead.appendChild(issueBtn);
     rssBox.appendChild(rssHead);
-    var rssList = mk("div", { className: "rows", style: "margin-top:8px" });
+    var rssList = mk("div", { className: "rows mt-sm" });
     var tokens = (widgetState.notifySettings && widgetState.notifySettings.rss_tokens) || [];
     if (!tokens.length) {
-      rssList.appendChild(mk("p", { className: "fine-print", style: "margin:0" }, "No RSS tokens issued yet."));
+      renderEmptyState(rssList, "No RSS tokens issued yet.", "Select Issue RSS token to generate a private feed link.");
     } else {
       tokens.forEach(function (t) {
         var row = mk("div", { className: "row" });
-        var info = mk("span", { className: "mono", style: "font-size:0.78rem;word-break:break-all" }, t.feed_url + (t.revoked ? " (revoked)" : ""));
+        var info = mk("span", { className: "mono text-xs break-all" }, t.feed_url + (t.revoked ? " (revoked)" : ""));
         row.appendChild(info);
         if (!t.revoked) {
           var revBtn = mk("button", { type: "button", className: "btn btn-danger btn-sm" }, "Revoke");
@@ -325,7 +336,7 @@
     wrap.appendChild(rssBox);
 
     // --- Webhooks ---
-    var whBox = mk("div", { style: "border-top:1px solid var(--line);padding-top:14px;margin-top:14px" });
+    var whBox = mk("div", { className: "panel-divider" });
     whBox.appendChild(mk("h3", {}, "Signed webhooks"));
     var whForm = mk("form", { className: "field-row" });
     var whUrlInput = mk("input", {
@@ -364,14 +375,14 @@
       });
     });
     whBox.appendChild(whForm);
-    var whList = mk("div", { className: "rows", style: "margin-top:8px" });
+    var whList = mk("div", { className: "rows mt-sm" });
     var hooks = (widgetState.notifySettings && widgetState.notifySettings.webhooks) || [];
     if (!hooks.length) {
-      whList.appendChild(mk("p", { className: "fine-print", style: "margin:0" }, "No active webhooks registered."));
+      renderEmptyState(whList, "No active webhooks registered.", "Enter an HTTPS endpoint above to receive signed signal deliveries.");
     } else {
       hooks.forEach(function (w) {
         var row = mk("div", { className: "row" });
-        row.appendChild(mk("span", { className: "mono", style: "font-size:0.78rem;word-break:break-all" }, "#" + w.hook_id + " · " + w.webhook_url));
+        row.appendChild(mk("span", { className: "mono text-xs break-all" }, "#" + w.hook_id + " · " + w.webhook_url));
         var delBtn = mk("button", { type: "button", className: "btn btn-danger btn-sm" }, "Revoke");
         delBtn.addEventListener("click", function () {
           api("/api/notifications/webhooks/" + encodeURIComponent(String(w.hook_id)), { method: "DELETE" }).then(function (r) {
