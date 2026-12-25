@@ -82,6 +82,7 @@ from sift.web.compliance import (
 )
 from sift.web.connections import ConnectionError as ConnError
 from sift.web.connections import ConnectionStore
+from sift.web.decks_api import build_decks_router
 from sift.web.mining import (
     ALLOWED_CLOSE_Z,
     ALLOWED_FORMATIONS,
@@ -100,6 +101,7 @@ from sift.web.mining import (
     _safe_verdict_copy,
     _stage_to_public,
 )
+from sift.web.public_share_notify_api import build_public_share_notify_router
 from sift.web.telemetry import TelemetryStore
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -167,6 +169,7 @@ def _onboarding_payload(handle: str | None = None) -> dict[str, Any]:
             "hit_loop_hint": card_copy.hit_loop_hint(handle=handle),
             "cards_are_candidates": deck_copy.cards_are_candidates_line(handle=handle),
             "glossary": card_copy.glossary(handle=handle),
+            "decks_glossary": deck_copy.deck_glossary(handle=handle),
             "privacy_note": PRIVACY_NOTE,
             "source": "sift.cards.copy + sift.decks.copy (cards_v4_1 + decks_v4_2)",
         }
@@ -193,6 +196,7 @@ def _onboarding_payload(handle: str | None = None) -> dict[str, Any]:
                 "trading decisions; SIFT does not trade."
             ),
             "glossary": {},
+            "decks_glossary": {},
             "privacy_note": PRIVACY_NOTE,
             "source": "static fallback (cards_v4_1 off)",
         }
@@ -309,6 +313,7 @@ class BetaRuntime:
         allow_synthetic_examples: bool | None = None,
         s2_B: int = cfg.S2_B,
         rate_limit_enabled: bool = True,
+        share_post_fetcher: Any = None,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -320,6 +325,7 @@ class BetaRuntime:
         )
         self.allow_synthetic_examples = allow_synthetic_examples
         self.s2_B = int(s2_B)
+        self.share_post_fetcher = share_post_fetcher
         self.limiter = RateLimiter(enabled=rate_limit_enabled)
 
         self._fast_pool = concurrent.futures.ThreadPoolExecutor(
@@ -356,6 +362,8 @@ class BetaRuntime:
             self.data_dir / "cards",
             card_secret=self.card_secret,
         )
+        if self.share_post_fetcher is not None:
+            self.card_layer.shares.post_fetcher = self.share_post_fetcher
         for comp in (
             self.card_layer.cards,
             self.card_layer.vault,
@@ -561,6 +569,7 @@ def create_app(
     allow_synthetic_examples: bool | None = None,
     s2_B: int = cfg.S2_B,
     rate_limit_enabled: bool = True,
+    share_post_fetcher: Any = None,
 ) -> FastAPI:
     """Create a configured FastAPI application for the SIFT Gate-1 beta."""
     resolved_data = Path(
@@ -578,6 +587,7 @@ def create_app(
         allow_synthetic_examples=allow_synthetic_examples,
         s2_B=s2_B,
         rate_limit_enabled=rate_limit_enabled,
+        share_post_fetcher=share_post_fetcher,
     )
 
     def _json(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
@@ -1781,6 +1791,26 @@ def create_app(
         return _json({"ok": True, "removed": connection_id})
 
     # =========================================================================
+    # Block 1 feature routers: Decks (S6), Share-for-Capacity, Public & Notify
+    # =========================================================================
+    app.include_router(
+        build_decks_router(
+            runtime,
+            require_user=_require_user,
+            json_responder=_json,
+            require_json_ct=_require_json_content_type,
+        )
+    )
+    app.include_router(
+        build_public_share_notify_router(
+            runtime,
+            require_user=_require_user,
+            json_responder=_json,
+            require_json_ct=_require_json_content_type,
+        )
+    )
+
+    # =========================================================================
     # Static web UI routes (confined to web/, blocking source/data files)
     # =========================================================================
 
@@ -1792,6 +1822,18 @@ def create_app(
     @app.get("/beta")
     async def serve_beta_app() -> FileResponse:
         return FileResponse(WEB_DIR / "beta.html", media_type="text/html; charset=utf-8")
+
+    @app.get("/calculator")
+    async def serve_calculator() -> FileResponse:
+        return FileResponse(
+            WEB_DIR / "dsr-calculator.html", media_type="text/html; charset=utf-8"
+        )
+
+    @app.get("/cards/{card_id}/face")
+    @app.get("/c/{card_id}")
+    async def serve_public_card(card_id: str) -> FileResponse:
+        _ = card_id
+        return FileResponse(WEB_DIR / "card.html", media_type="text/html; charset=utf-8")
 
     @app.get("/{rel_path:path}")
     async def serve_static(rel_path: str) -> Response:
