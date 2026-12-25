@@ -37,6 +37,7 @@ import argparse
 import json
 import math
 import os
+import re
 import resource
 import sys
 import time
@@ -109,31 +110,47 @@ def peak_rss_bytes() -> int:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
 
-def load_price_matrix(warehouse_root: str, symbols: list[str], exchange: str = "US") -> tuple[np.ndarray, list[str], dict]:
+_SEG_SUFFIX_RE = re.compile(r"__seg\d+$", re.IGNORECASE)
+
+
+def _parquet_base_stem(stem: str) -> str:
+    return _SEG_SUFFIX_RE.sub("", str(stem or "").strip())
+
+
+def load_price_matrix(
+    warehouse_root: str,
+    symbols: list[str],
+    exchange: str = "US",
+    *,
+    date_bounds: dict[str, tuple[str, str]] | None = None,
+) -> tuple[np.ndarray, list[str], dict]:
     """Load adjusted_close series for the given symbols from the warehouse,
     aligned on the union of trading dates (inner join on dates present for all
     symbols; missing cells are NaN and masked downstream). Returns
     (prices T x N, kept_symbols, info).
 
-    Symbols are accepted both bare (``AAPL``) and exchange-suffixed
-    (``AAPL.US``): the EODHD ingest path writes ``AAPL`` parquet files whose
-    ``symbol`` column is ``AAPL.US``, and the yfinance path writes Yahoo-style
-    bare tickers (``AAPL``, ``BRK-B``) whose ``symbol`` column is ``AAPL.US``.
-    Both resolve to the same ``eod/<EX>/<base>.parquet`` file; the lookup
-    strips the ``.EX`` suffix exactly like the EODHD path did, and falls back
-    to the raw name for Yahoo-style class shares (``BRK-B``).
+    Supports virtual internal-gap segment stems (``SYM__segN``) via
+    ``date_bounds``.
     """
     frames = {}
     ex_suffix = f".{exchange.upper()}"
+    bounds_map = {str(k).upper(): v for k, v in (date_bounds or {}).items()}
     for sym in symbols:
-        base = sym[:-len(ex_suffix)] if sym.upper().endswith(ex_suffix) else sym
+        raw_stem = sym[:-len(ex_suffix)] if sym.upper().endswith(ex_suffix) else sym
+        base = _parquet_base_stem(raw_stem)
         df = wh.read_parquet(wh.eod_parquet_path(warehouse_root, exchange, base))
         if (df is None or df.empty) and base != sym:
-            df = wh.read_parquet(wh.eod_parquet_path(warehouse_root, exchange, sym))
+            df = wh.read_parquet(wh.eod_parquet_path(warehouse_root, exchange, _parquet_base_stem(sym)))
         if df is None or df.empty:
             continue
         s = df.set_index("date")["adjusted_close"].astype(float)
-        frames[sym] = s
+        seg_bounds = bounds_map.get(sym.upper()) or bounds_map.get(raw_stem.upper())
+        if seg_bounds is not None:
+            b_lo, b_hi = seg_bounds
+            idx_str = s.index.astype(str).str.slice(0, 10)
+            s = s[(idx_str >= b_lo) & (idx_str <= b_hi)]
+        if not s.empty:
+            frames[sym] = s
     if not frames:
         return np.zeros((0, 0)), [], {"loaded": 0}
     panel = pd.DataFrame(frames).sort_index()
@@ -232,6 +249,125 @@ def register_trial(ledger: Ledger, params: dict, vintage: str, provenance: str =
     return trial, (existing is not None), dt
 
 
+def _stem_upper(sym: str, exchange: str = "US") -> str:
+    ex_suffix = f".{exchange.upper()}"
+    s = str(sym or "").strip().upper()
+    return s[:-len(ex_suffix)] if s.endswith(ex_suffix) else s
+
+
+def _resolve_asof_dup_file(uroot: str, raw_path: str) -> str:
+    cand = raw_path if os.path.isabs(raw_path) else os.path.join(uroot, raw_path)
+    resolved = os.path.realpath(cand)
+    if not resolved.startswith(uroot + os.sep) or not os.path.isfile(resolved):
+        raise SystemExit(
+            f"refusing to run: declared duplicate-history cluster file missing or "
+            f"outside universe directory ({raw_path!r})"
+        )
+    return resolved
+
+
+def _load_duplicate_cluster_pairs(
+    warehouse_root: str, exchange: str = "US", *, asof: str | None = None
+) -> frozenset[tuple[str, str]]:
+    """Load forbidden intra-cluster duplicate pairs keyed to ``asof`` (fail-closed)."""
+    uroot = os.path.realpath(os.path.join(warehouse_root, "universe"))
+    manifest = wh.read_json(os.path.join(uroot, "manifest.json"))
+    dup_file: str | None = None
+    expected_asof = str(asof)[:10] if asof else None
+
+    if isinstance(manifest, dict):
+        m_asof = str(manifest.get("asof") or "")[:10]
+        if expected_asof is None or m_asof == expected_asof:
+            dup_meta = manifest.get("duplicate_history_clusters")
+            if isinstance(dup_meta, dict):
+                dup_raw = dup_meta.get("path")
+                dup_cnt = int(dup_meta.get("clusters_count") or 0)
+                if dup_raw or dup_cnt > 0:
+                    if not isinstance(dup_raw, str) or not dup_raw.strip():
+                        raise SystemExit(
+                            "refusing to run: manifest declares duplicate_history_clusters "
+                            "without a valid path"
+                        )
+                    dup_file = _resolve_asof_dup_file(uroot, dup_raw)
+
+    if dup_file is None and expected_asof is not None:
+        direct_cand = os.path.join(uroot, f"duplicate_clusters_{expected_asof}.json")
+        if os.path.exists(direct_cand):
+            dup_file = _resolve_asof_dup_file(uroot, direct_cand)
+
+    if dup_file is None:
+        return frozenset()
+
+    try:
+        payload = wh.read_json(dup_file)
+    except Exception as exc:
+        raise SystemExit(
+            f"refusing to run: unreadable duplicate-cluster file {dup_file!r}: {exc}"
+        ) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("clusters"), list):
+        raise SystemExit(f"refusing to run: malformed duplicate-cluster file {dup_file!r}")
+    file_asof = payload.get("asof")
+    if expected_asof and file_asof is not None and str(file_asof).strip()[:10] != expected_asof:
+        raise SystemExit(
+            f"refusing to run: duplicate-cluster file asof mismatch ({file_asof!r} != {expected_asof!r})"
+        )
+
+    pairs: set[tuple[str, str]] = set()
+    for cluster in payload["clusters"]:
+        if not isinstance(cluster, list):
+            continue
+        stems = sorted({_stem_upper(str(s), exchange) for s in cluster if str(s).strip()})
+        for a in range(len(stems)):
+            for b in range(a + 1, len(stems)):
+                pairs.add((stems[a], stems[b]))
+    return frozenset(pairs)
+
+
+def _dedup_panel_indices(
+    kept_stems: list[str],
+    dup_pairs: frozenset[tuple[str, str]],
+) -> list[int]:
+    n = len(kept_stems)
+    if n < 2:
+        return list(range(n))
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[max(rx, ry)] = min(rx, ry)
+
+    by_base: dict[str, list[int]] = {}
+    by_stem: dict[str, list[int]] = {}
+    for idx, st in enumerate(kept_stems):
+        by_base.setdefault(_parquet_base_stem(st).upper(), []).append(idx)
+        by_stem.setdefault(st, []).append(idx)
+    for idxs in by_base.values():
+        for k in range(1, len(idxs)):
+            _union(idxs[0], idxs[k])
+    for sa, sb in dup_pairs:
+        idxs_a = by_stem.get(sa)
+        idxs_b = by_stem.get(sb)
+        if idxs_a and idxs_b:
+            for ia in idxs_a:
+                for ib in idxs_b:
+                    _union(ia, ib)
+    seen: set[int] = set()
+    reps = []
+    for idx in range(n):
+        r = _find(idx)
+        if r not in seen:
+            seen.add(r)
+            reps.append(idx)
+    return reps if len(reps) >= 2 else list(range(n))
+
+
 def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
               max_pairs: int, formation: int, s2_B: int, measurements_path: str,
               exchange: str = "US", max_universe: int = 1000,
@@ -249,10 +385,33 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
     log(f"data vintage: {vintage[:16]}…  scope={scope_id} family={FAMILY} source={source}")
 
     uni = pd.read_parquet(universe_path)
-    symbols = [s for s in uni["symbol"].tolist()][:max_universe]
+    uni_slice = uni.iloc[:max_universe]
+    symbols = [s for s in uni_slice["symbol"].tolist()]
+    uni_asof: str | None = None
+    if "asof" in uni_slice.columns and not uni_slice["asof"].dropna().empty:
+        uni_asof = str(uni_slice["asof"].dropna().iloc[0]).strip()[:10]
+    else:
+        m_asof = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(universe_path))
+        if m_asof:
+            uni_asof = m_asof.group(1)
+    date_bounds: dict[str, tuple[str, str]] = {}
+    if "first_date" in uni_slice.columns and "last_date" in uni_slice.columns:
+        for sym, d_lo, d_hi in zip(
+            uni_slice["symbol"], uni_slice["first_date"], uni_slice["last_date"]
+        ):
+            if sym is not None and not pd.isna(d_lo) and not pd.isna(d_hi):
+                date_bounds[_stem_upper(str(sym), exchange)] = (
+                    str(d_lo).strip()[:10],
+                    str(d_hi).strip()[:10],
+                )
     log(f"universe: {len(symbols)} symbols from {os.path.basename(universe_path)}")
 
-    prices, kept, info = load_price_matrix(warehouse_root, symbols, exchange)
+    dup_pairs = _load_duplicate_cluster_pairs(
+        warehouse_root, exchange, asof=uni_asof
+    )
+    prices, kept, info = load_price_matrix(
+        warehouse_root, symbols, exchange, date_bounds=date_bounds
+    )
     log(f"price matrix: {prices.shape[0]} bars x {prices.shape[1]} symbols ({info})")
     if prices.shape[1] < 2:
         raise SystemExit("need at least 2 symbols with overlapping bars")
@@ -285,18 +444,34 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
     rets = np.zeros_like(disc_slice)
     rets[1:] = np.diff(np.log(disc_slice), axis=0)
     corr = corr_matrix(rets[1:])
+    kept_stems = [_stem_upper(s, exchange) for s in kept]
+    rep_idx = _dedup_panel_indices(kept_stems, dup_pairs)
+    panel_corr = corr_matrix(rets[1:, rep_idx]) if len(rep_idx) < len(kept_stems) else corr
     n = corr.shape[0]
     corr_bytes = n * n * 8
     log(f"corr matrix: {n}x{n} float64 = {corr_bytes/1e6:.1f} MB (measured allocation); "
         f"peak RSS so far {peak_rss_bytes()/1e9:.2f} GB")
 
     # candidate pairs: rank by |corr| descending, take top max_pairs (screening
-    # stage — the pairs family's discovery step), deterministic order.
+    # stage — the pairs family's discovery step), skipping any copied-history
+    # duplicate cluster pairs or same-base segments.
     iu = np.triu_indices(n, k=1)
     cvals = corr[iu]
     order = np.argsort(-np.abs(np.nan_to_num(cvals)))
-    cand = [(int(iu[0][k]), int(iu[1][k])) for k in order[:max_pairs]]
-    log(f"candidate pairs: {len(cand)} (top by |corr|)")
+    cand = []
+    skipped_dup = 0
+    for k in order:
+        if len(cand) >= max_pairs:
+            break
+        i_idx, j_idx = int(iu[0][k]), int(iu[1][k])
+        a, b = kept_stems[i_idx], kept_stems[j_idx]
+        if _parquet_base_stem(a) == _parquet_base_stem(b) or (
+            dup_pairs and ((a, b) in dup_pairs or (b, a) in dup_pairs)
+        ):
+            skipped_dup += 1
+            continue
+        cand.append((i_idx, j_idx))
+    log(f"candidate pairs: {len(cand)} (top by |corr|; skipped {skipped_dup} duplicate-history pair(s))")
 
     ledger = Ledger(ledger_path)
     # soundness #10: wire the card layer so survivors actually mint (the
@@ -305,7 +480,7 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
     cards_reg = CardRegistry(cards_path) if cards_path else None
     card_minter = CardMinter(ledger, cards_reg) if cards_reg is not None else None
     runner = GauntletRunner(ledger, seed=20261115, card_minter=card_minter,
-                            panel_corr=corr)
+                            panel_corr=panel_corr)
     # sift #59: pre-register (freeze) the evaluation epoch's admission
     # denominator BEFORE any trial runs. The pairs stratum's trials share
     # the panel's assets, so they are correlated; the DSR benchmark must use

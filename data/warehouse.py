@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from typing import Optional
 
@@ -39,6 +40,182 @@ EOD_COLUMNS = [
     "date", "open", "high", "low", "close", "adjusted_close",
     "volume", "dollar_volume", "symbol", "exchange",
 ]
+
+# Per-exchange currency / sub-unit and calendar metadata for EODHD All-World.
+# Sub-unit exchanges quote prices in minor currency units (e.g. LSE in GBX
+# pence = 0.01 GBP); dollar_volume scaling resolves per-symbol currency first
+# (via symbol_metadata[sym]["Currency"]) before falling back here.
+EXCHANGE_SPECS: dict[str, dict[str, object]] = {
+    "US": {"currency": "USD", "price_subunit_scale": 1.0, "calendar_profile": "US"},
+    "LSE": {"currency": "GBP", "price_subunit_scale": 0.01, "calendar_profile": "UK"},
+    "JSE": {"currency": "ZAR", "price_subunit_scale": 0.01, "calendar_profile": "ZA"},
+    "TA": {"currency": "ILS", "price_subunit_scale": 0.01, "calendar_profile": "IL"},
+    "XETRA": {"currency": "EUR", "price_subunit_scale": 1.0, "calendar_profile": "EU"},
+    "PA": {"currency": "EUR", "price_subunit_scale": 1.0, "calendar_profile": "EU"},
+    "TO": {"currency": "CAD", "price_subunit_scale": 1.0, "calendar_profile": "CA"},
+    "TSE": {"currency": "JPY", "price_subunit_scale": 1.0, "calendar_profile": "JP"},
+    "AU": {"currency": "AUD", "price_subunit_scale": 1.0, "calendar_profile": "AU"},
+}
+
+# Case-sensitive sub-unit codes (e.g. "GBp" pence vs "GBP" pounds) are checked
+# BEFORE upper-casing; uppercase minor-unit codes ("GBX", "ZAC", "ILA") follow.
+_SUBUNIT_CURRENCIES_EXACT: dict[str, tuple[str, float]] = {
+    "GBp": ("GBP", 0.01),
+    "ZAc": ("ZAR", 0.01),
+    "ILa": ("ILS", 0.01),
+}
+SUBUNIT_CURRENCIES_UPPER: dict[str, tuple[str, float]] = {
+    "GBX": ("GBP", 0.01),
+    "ZAC": ("ZAR", 0.01),
+    "ILA": ("ILS", 0.01),
+}
+
+# Conservative reference USD FX spot rates for major All-World currencies when
+# explicit warehouse meta/fx_to_usd.json or eod/FOREX/*.parquet are absent.
+REFERENCE_FX_TO_USD: dict[str, float] = {
+    "USD": 1.0,
+    "GBP": 1.27,
+    "EUR": 1.08,
+    "CAD": 0.72,
+    "JPY": 0.0065,
+    "AUD": 0.65,
+    "ZAR": 0.055,
+    "ILS": 0.27,
+    "CHF": 1.13,
+    "HKD": 0.128,
+    "SEK": 0.094,
+    "NOK": 0.091,
+    "DKK": 0.145,
+    "SGD": 0.75,
+    "NZD": 0.59,
+    "KRW": 0.00072,
+    "TWD": 0.031,
+    "INR": 0.012,
+    "BRL": 0.17,
+    "MXN": 0.050,
+}
+
+
+def exchange_spec(exchange: str) -> dict[str, object]:
+    """Return currency, price sub-unit scale, and calendar profile for ``exchange``."""
+    return dict(
+        EXCHANGE_SPECS.get(
+            str(exchange or "US").strip().upper(),
+            {"currency": "UNKNOWN", "price_subunit_scale": 1.0, "calendar_profile": "NON_US"},
+        )
+    )
+
+
+def symbol_currency_and_scale(
+    exchange: str, symbol_meta: dict | None = None
+) -> tuple[str, float]:
+    """Resolve ``(major_currency, price_subunit_scale)`` per symbol from metadata.
+
+    Prefers ``symbol_meta["Currency"]`` (converting sub-unit codes ``GBX``/``GBp``
+    -> ``("GBP", 0.01)``, ``ZAC``/``ZAc`` -> ``("ZAR", 0.01)``, ``ILA``/``ILa``
+    -> ``("ILS", 0.01)``, and major currencies to ``1.0``) before falling back
+    to the exchange-level default.
+    """
+    if isinstance(symbol_meta, dict):
+        raw_ccy = str(symbol_meta.get("Currency") or "").strip()
+        if raw_ccy:
+            if raw_ccy in _SUBUNIT_CURRENCIES_EXACT:
+                return _SUBUNIT_CURRENCIES_EXACT[raw_ccy]
+            up = raw_ccy.upper()
+            if up in SUBUNIT_CURRENCIES_UPPER:
+                return SUBUNIT_CURRENCIES_UPPER[up]
+            return (up, 1.0)
+    spec = exchange_spec(exchange)
+    return (str(spec["currency"]), float(spec["price_subunit_scale"]))
+
+
+def price_subunit_scale(exchange: str, symbol_meta: dict | None = None) -> float:
+    """Scale factor converting quoted price units into major currency units."""
+    return symbol_currency_and_scale(exchange, symbol_meta)[1]
+
+
+def load_fx_rates_to_usd(root: str, asof: str | None = None) -> dict[str, float]:
+    """Load warehouse USD FX conversion rates from ``meta/fx_to_usd.json`` and
+    ``eod/FOREX/*.parquet`` up to ``asof``."""
+    rates: dict[str, float] = {"USD": 1.0}
+    asof_cut = str(asof)[:10] if asof else None
+
+    fx_json = read_json(os.path.join(root, "meta", "fx_to_usd.json"))
+    if isinstance(fx_json, dict):
+        for k, val in fx_json.items():
+            ccy = str(k or "").strip().upper()
+            if not ccy:
+                continue
+            if isinstance(val, (int, float)):
+                f = float(val)
+                if math.isfinite(f) and f > 0.0:
+                    rates[ccy] = f
+            elif isinstance(val, dict):
+                candidates = []
+                for dk, dv_raw in val.items():
+                    d_str = str(dk)[:10]
+                    if asof_cut is not None and d_str > asof_cut:
+                        continue
+                    try:
+                        f = float(dv_raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(f) and f > 0.0:
+                        candidates.append((d_str, f))
+                if candidates:
+                    candidates.sort(key=lambda item: item[0])
+                    rates[ccy] = candidates[-1][1]
+
+    forex_dir = os.path.join(root, "eod", "FOREX")
+    if os.path.isdir(forex_dir):
+        for name in sorted(os.listdir(forex_dir)):
+            if not name.endswith(".parquet"):
+                continue
+            stem = name[:-len(".parquet")].split(".")[0].upper()
+            if len(stem) != 6 or not (stem.endswith("USD") or stem.startswith("USD")):
+                continue
+            df = read_parquet(os.path.join(forex_dir, name))
+            if df is None or df.empty or "close" not in df.columns or "date" not in df.columns:
+                continue
+            work = df[["date", "close"]].copy()
+            work["_d"] = work["date"].astype(str).str.slice(0, 10)
+            if asof_cut is not None:
+                work = work[work["_d"] <= asof_cut]
+            work["close"] = pd.to_numeric(work["close"], errors="coerce")
+            work = work[work["close"].notna() & (work["close"] > 0.0)].sort_values("_d")
+            if work.empty:
+                continue
+            last_close = float(work["close"].iloc[-1])
+            if not math.isfinite(last_close) or last_close <= 0.0:
+                continue
+            if stem.endswith("USD"):
+                rates[stem[:3]] = last_close
+            else:
+                rates[stem[3:]] = 1.0 / last_close
+
+    rates["USD"] = 1.0
+    return rates
+
+
+def resolve_fx_to_usd(
+    currency: str,
+    fx_rates_to_usd: dict[str, float] | None = None,
+    *,
+    allow_reference_fallback: bool = True,
+) -> float | None:
+    """Resolve ``1 unit of currency -> USD`` or ``None`` if unavailable (fail-closed)."""
+    ccy = str(currency or "").strip().upper()
+    if not ccy or ccy == "UNKNOWN":
+        return None
+    if ccy == "USD":
+        return 1.0
+    if fx_rates_to_usd and ccy in fx_rates_to_usd:
+        val = float(fx_rates_to_usd[ccy])
+        if math.isfinite(val) and val > 0.0:
+            return val
+    if allow_reference_fallback and ccy in REFERENCE_FX_TO_USD:
+        return float(REFERENCE_FX_TO_USD[ccy])
+    return None
 
 
 def write_json_atomic(obj, path: str) -> None:
