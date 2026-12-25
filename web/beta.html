@@ -99,6 +99,7 @@
           <button type="button" class="tab-btn active" data-app-tab="mine">Guided First Run &amp; Mining</button>
           <button type="button" class="tab-btn" data-app-tab="trials">Trial History</button>
           <button type="button" class="tab-btn" data-app-tab="vault">Vault &amp; Card Faces</button>
+          <button type="button" class="tab-btn" data-app-tab="decks">Decks &amp; S6 Portfolios</button>
         </div>
 
         <!-- ---- TAB 1: UNIFIED SLOT BUILDER & MINING ---- -->
@@ -241,17 +242,23 @@
               <div class="rows" id="archive-list"></div>
             </div>
 
-            <div id="card-face-panel">
-              <div class="panel-box">
-                <p class="eyebrow">Server-rendered anonymized face</p>
-                <h3 style="margin-top: 6px;">Select a card to inspect</h3>
-                <p class="serif" style="color: var(--ink-dim); font-size: 0.92rem;">
-                  Every shareable card face is rendered server-side from ledger stage rows only — never raw tickers, never direction, never P&amp;L. Your private owner-only spec is revealed separately on demand.
-                </p>
+            <div>
+              <div id="card-face-panel">
+                <div class="panel-box">
+                  <p class="eyebrow">Server-rendered anonymized face</p>
+                  <h3 style="margin-top: 6px;">Select a card to inspect</h3>
+                  <p class="serif" style="color: var(--ink-dim); font-size: 0.92rem;">
+                    Every shareable card face is rendered server-side from ledger stage rows only — never raw tickers, never direction, never P&amp;L. Your private owner-only spec is revealed separately on demand.
+                  </p>
+                </div>
               </div>
+              <div id="card-actions-slot"></div>
             </div>
           </div>
         </div>
+
+        <!-- ---- TAB 4: MULTI-HORIZON DECKS & S6 ---- -->
+        <div id="tab-decks" class="hidden"></div>
       </section>
     </div>
   </main>
@@ -265,5 +272,7 @@
   </footer>
 
   <script src="/beta.js"></script>
+  <script src="/decks.js"></script>
+  <script src="/card_actions.js"></script>
 </body>
 </html>

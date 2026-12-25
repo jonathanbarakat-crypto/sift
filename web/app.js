@@ -31,6 +31,43 @@
     })
     .catch(function () { /* static copy already in the HTML — nothing to do */ });
 
+  // Public registry kill-counter strip (progressive enhancement):
+  // stays hidden on pure static hosts, 404s, or malformed payloads.
+  var killStrip = document.getElementById("registry-kill-strip");
+  if (killStrip) {
+    fetch("/api/registry/stats", { headers: { "Accept": "application/json" } })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (body) {
+        if (!body) return;
+        var stats = (body.stats && typeof body.stats === "object") ? body.stats : body;
+        var total = Number(stats.total_trials);
+        var killed = Number(stats.total_killed);
+        var survivors = Number(stats.total_survivors);
+        var rateRaw = stats.overall_kill_rate;
+        var hasCounts = Number.isFinite(total) && total >= 0 &&
+                        Number.isFinite(killed) && killed >= 0 &&
+                        Number.isFinite(survivors) && survivors >= 0;
+        if (!hasCounts) return;
+        var rateText = "0.0%";
+        if (typeof rateRaw === "number" && Number.isFinite(rateRaw) && rateRaw >= 0) {
+          var pct = rateRaw <= 1 ? rateRaw * 100 : rateRaw;
+          rateText = pct.toFixed(1) + "%";
+        } else if (total > 0) {
+          rateText = ((killed / total) * 100).toFixed(1) + "%";
+        }
+        var elTotal = document.getElementById("ks-total-trials");
+        var elKilled = document.getElementById("ks-total-killed");
+        var elSurvivors = document.getElementById("ks-total-survivors");
+        var elRate = document.getElementById("ks-kill-rate");
+        if (elTotal) elTotal.textContent = Math.trunc(total).toLocaleString();
+        if (elKilled) elKilled.textContent = Math.trunc(killed).toLocaleString();
+        if (elSurvivors) elSurvivors.textContent = Math.trunc(survivors).toLocaleString();
+        if (elRate) elRate.textContent = rateText;
+        killStrip.classList.remove("hidden");
+      })
+      .catch(function () { /* keep strip hidden on static host or endpoint error */ });
+  }
+
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
     var email = input.value.trim();

@@ -341,6 +341,31 @@ code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums;
   background: var(--bg-alt); color: var(--ink);
 }
 
+/* ---------- decks, share/notify controls & public card page ---------- */
+.deck-card, .action-panel {
+  margin-top: 14px; padding: 16px 18px; border-radius: 12px;
+  background: var(--bg-alt); border: 1px solid var(--line);
+}
+.deck-row, .card-action-row {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 10px; flex-wrap: wrap; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--line); background: var(--surface, var(--bg));
+}
+.deck-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 9px; border-radius: 999px;
+  font-family: var(--font-mono); font-size: 0.74rem; letter-spacing: 0.04em;
+  border: 1px solid var(--line); color: var(--ink);
+}
+.deck-badge.rank-S, .deck-badge.rank-A { border-color: rgba(155, 197, 61, 0.55); color: #9BC53D; }
+.deck-badge.rank-B, .deck-badge.rank-C { border-color: rgba(127, 180, 201, 0.55); color: var(--accent); }
+.deck-badge.rank-D, .deck-badge.rank-F, .deck-badge.unranked { border-color: rgba(224, 177, 94, 0.55); color: #E0B15E; }
+.public-card-wrap { max-width: 760px; margin: 40px auto; padding: 0 20px; }
+.public-card-wrap .card-png { max-width: 480px; margin: 16px auto; }
+.card-actions-grid { display: grid; gap: 12px; margin-top: 12px; }
+.deck-grid { display: grid; gap: 14px; }
+.deck-check-list { display: grid; gap: 6px; max-height: 260px; overflow-y: auto; padding-right: 4px; }
+
 /* ---------- footer ---------- */
 .site-footer { border-top: 1px solid var(--line); padding: 32px 0 44px; color: var(--ink-dim); font-size: 0.88rem; }
 .footer-row p { max-width: 58em; }

@@ -86,6 +86,10 @@
     });
   }
 
+  function emit(name, detail) {
+    document.dispatchEvent(new CustomEvent(name, { bubbles: true, detail: detail || {} }));
+  }
+
   // ---- auth view <-> app view ----
   function showApp(user) {
     state.user = user;
@@ -97,6 +101,7 @@
     loadCatalog();
     loadTrials();
     loadVault();
+    emit("sift:app-shown", { user: user });
   }
 
   function showAuth() {
@@ -122,6 +127,7 @@
     $("app-view").classList.add("hidden");
     $("auth-view").classList.remove("hidden");
     $("logout-btn").classList.add("hidden");
+    emit("sift:auth-shown");
   }
 
   function checkSession() {
@@ -153,8 +159,10 @@
       $("tab-mine").classList.toggle("hidden", tab !== "mine");
       $("tab-trials").classList.toggle("hidden", tab !== "trials");
       $("tab-vault").classList.toggle("hidden", tab !== "vault");
+      if ($("tab-decks")) $("tab-decks").classList.toggle("hidden", tab !== "decks");
       if (tab === "trials") loadTrials();
       if (tab === "vault") loadVault();
+      if (tab === "decks") emit("sift:tab-decks");
     });
   });
 
@@ -1088,6 +1096,7 @@
       privWrap.appendChild(revealBtn);
       privWrap.appendChild(privSlot);
       panel.appendChild(privWrap);
+      emit("sift:card-selected", { cardId: f.card_id, face: f });
     });
   }
 

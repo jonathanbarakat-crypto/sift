@@ -93,6 +93,43 @@ def _format_report_text(rep: dict) -> str:
         f"non_card_holders={g1a['non_card_holders']['active_k']}/{g1a['non_card_holders']['matured_n']} "
         f"({g1a['non_card_holders']['band']})"
     )
+    g1b = sec["g1_b_ghost_ratio"]
+    lines.append(
+        "  G1-b ghost ratio: "
+        f"ghosts={g1b['ghost_cards']}/{g1b['total_cards']} "
+        f"(ratio={g1b['ghost_ratio']:.4f}, regular={g1b['regular_cards']}, "
+        f"promoted={g1b['ghosts_promoted']})"
+    )
+    g1c = sec["g1_c_anchored_vs_unanchored"]
+    if g1c:
+        lines.append("  G1-c anchored vs unanchored (directional only, no p-values):")
+        for row in g1c:
+            lines.append(
+                f"    {row['family']}/{row['scope_id']}: "
+                f"anchored={row['anchored_survivors']}/{row['anchored_trials']}, "
+                f"unanchored={row['unanchored_survivors']}/{row['unanchored_trials']} "
+                f"({row['directional_read']})"
+            )
+    else:
+        lines.append("  G1-c anchored vs unanchored (directional only, no p-values): none")
+    g1d = sec["g1_d_share_grant_d30_counts_only"]
+    lines.append(
+        "  G1-d D30 share-grant split (counts only, no p-values): "
+        f"sharers={g1d['sharers']['active_k']}/{g1d['sharers']['matured_n']} "
+        f"({g1d['sharers']['band']}), "
+        f"non_sharers={g1d['non_sharers']['active_k']}/{g1d['non_sharers']['matured_n']} "
+        f"({g1d['non_sharers']['band']})"
+    )
+    g1e = sec["g1_e_vault_turnover"]
+    lines.append(
+        "  G1-e vault turnover: "
+        f"minted={g1e['cards_minted']} discarded={g1e['cards_discarded']} "
+        f"(pool={g1e['discards_to_pool']} archive={g1e['discards_to_archive']} "
+        f"ratio={g1e['discard_per_mint_ratio']:.4f}), "
+        f"cards/user min={g1e['cards_per_user_min']} "
+        f"median={g1e['cards_per_user_median']} "
+        f"max={g1e['cards_per_user_max']}"
+    )
     return "\n".join(lines)
 
 

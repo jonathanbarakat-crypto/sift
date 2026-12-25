@@ -418,3 +418,133 @@ def test_c2_english_word_tickers_no_false_500_while_blocking_real_leaks(tmp_path
         ):
             with pytest.raises(ComplianceError):
                 guard_api_payload(bad_payload, extra_symbols=extra)
+
+
+def test_block1_routes_zero_leaks_and_single_letter_ticker_guard(tmp_path: Path):
+    """Verify every Block 1 route wired into create_app() emits zero tickers,
+    raw prices, banned phrases, or email PII on a real warehouse, while bare
+    single-letter tickers (A, B, C, D, F, S) still fail closed."""
+    from data import universe as pit_universe
+    from data.dollar_volume import _observed_fixed_holiday, us_only_holidays
+
+    wh_root = tmp_path / "wh_b1"
+    rng = np.random.Generator(np.random.PCG64(777))
+    raw_dates = pd.bdate_range("2019-01-02", periods=1700)
+    hols: set = set()
+    for y in range(int(raw_dates[0].year), int(raw_dates[-1].year) + 2):
+        hols.update(us_only_holidays(y))
+        hols.add(_observed_fixed_holiday(y, 1, 1))
+        hols.add(_observed_fixed_holiday(y, 12, 25))
+    dates = pd.DatetimeIndex([d for d in raw_dates if d.date() not in hols])[:1600]
+    asof = dates[-1].strftime("%Y-%m-%d")
+
+    base = np.cumsum(rng.normal(0.0, 0.01, len(dates)))
+    e = rng.normal(0.0, 1.0, len(dates))
+    s = np.zeros(len(dates))
+    for t in range(1, len(dates)):
+        s[t] = 0.70 * s[t - 1] + 10.0 * e[t]
+
+    for sym in ("AAPL", "MSFT", "JPM", "BAC"):
+        if sym == "AAPL":
+            px = 150.0 * np.exp(base)
+        elif sym == "MSFT":
+            px = 150.0 * np.exp(base + s / 100.0)
+        else:
+            px = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, len(dates))))
+        df = pd.DataFrame({
+            "date": [d.strftime("%Y-%m-%d") for d in dates],
+            "open": px,
+            "high": px * 1.01,
+            "low": px * 0.99,
+            "close": px,
+            "adjusted_close": px,
+            "volume": np.full(len(dates), 1_000_000.0),
+            "dollar_volume": px * 1_000_000.0,
+            "symbol": f"{sym}.US",
+            "exchange": "US",
+        })
+        wh.write_parquet_atomic(df, wh.eod_parquet_path(str(wh_root), "US", sym))
+        wh.write_json_atomic([], wh.splits_json_path(str(wh_root), "US", sym))
+
+    assert pit_universe.main(["--warehouse", str(wh_root), "--n", "50", "--asof", asof]) == 0
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        warehouse_dir=wh_root,
+        card_secret=b"b1-compliance-secret",
+        allow_synthetic_examples=False,
+        s2_B=200,
+    )
+    with TestClient(app) as tc:
+        rt = app.state.runtime
+        inv = rt.call(rt.auth.create_invite, wave="wave-1", max_uses=1)
+        su = tc.post(
+            "/api/auth/signup",
+            json={
+                "email": SECRET_EMAIL,
+                "password": "very-strong-password-99",
+                "invite_code": inv["code"],
+                "tos_accepted": True,
+            },
+        )
+        assert su.status_code == 201
+        h = {"Authorization": f"Bearer {su.json()['session_token']}"}
+
+        # Run one real-warehouse mining trial to mint a card
+        r_run = tc.post(
+            "/api/mining/runs",
+            headers=h,
+            json={
+                "slot_a": {"kind": "symbol", "value": "AAPL"},
+                "slot_b": {"kind": "symbol", "value": "MSFT"},
+                "scope_id": "horizon_5y_top1k",
+            },
+        )
+        assert r_run.status_code == 202
+        rid = r_run.json()["run"]["run_id"]
+        for _ in range(120):
+            snap = tc.get(f"/api/mining/runs/{rid}", headers=h)
+            if snap.json()["run"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        card_id = next(
+            t["card_id"] for t in tc.get("/api/trials", headers=h).json()["trials"] if t["card_id"]
+        )
+
+        # Public & authenticated HTML pages
+        for page in ("/", "/app", "/calculator", f"/cards/{card_id}/face", f"/c/{card_id}"):
+            rp = tc.get(page)
+            assert rp.status_code == 200, page
+            assert "text/html" in rp.headers["content-type"]
+
+        # Block 1 JSON endpoints checked for zero real tickers/emails/forbidden keys
+        for path, hdrs, allow_neg in (
+            ("/api/registry/stats", None, False),
+            ("/api/decks/buckets", h, True),
+            ("/api/decks", h, False),
+            (f"/api/public/cards/{card_id}/face", None, True),
+            ("/api/share/status", h, False),
+            ("/api/notifications/settings", h, False),
+            ("/api/onboarding", h, True),
+        ):
+            resp = tc.get(path, headers=hdrs)
+            assert resp.status_code == 200, f"{path} -> {resp.status_code}: {resp.text[:200]}"
+            _assert_no_leaks(resp.text, allow_legal_negations=allow_neg, context=f"GET {path}")
+
+        # Owner PNG endpoint
+        r_png = tc.get(f"/api/cards/{card_id}/face.png?scale=1", headers=h)
+        assert r_png.status_code == 200
+        assert r_png.headers["content-type"] == "image/png"
+        assert r_png.content.startswith(b"\x89PNG")
+
+        # Bare single-letter tickers A, B, C, D, F, S STILL fail closed outside exact phrases
+        single_syms = frozenset({"A", "B", "C", "D", "F", "S"})
+        for letter in ("A", "B", "C", "D", "F", "S"):
+            with pytest.raises(ComplianceError):
+                guard_api_payload({"message": f"Watch {letter} closely"}, extra_symbols=single_syms)
+        # Canonical deck rank copy passes cleanly even with single-letter tickers in extra_symbols
+        guard_api_payload(
+            {"message": "B — solid portfolio evidence (F, D, C, B, A, S) ranked F to S F-S rank"},
+            extra_symbols=single_syms,
+        )
