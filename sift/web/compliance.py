@@ -90,6 +90,7 @@ _LEGAL_CLAUSE_FIELDS = frozenset({
     "statement",
     "tos_acceptance",
     "cards_are_candidates",
+    "candidates_line",
     "disclaimer",
     "privacy_note",
 })
@@ -142,7 +143,34 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
     "ceremony_segment": frozenset({"flicker", "amber_control", "s5_validation"}),
     "family": frozenset({"pairs", "lead_lag", "deck"}),
     "allowed_families": frozenset({"pairs", "lead_lag"}),
-    "kind": frozenset({"regular", "ghost"}),
+    "kind": frozenset({"regular", "ghost", "ranked", "custom"}),
+    "rank": frozenset({"F", "D", "C", "B", "A", "S"}),
+    "horizon": frozenset({"mixed", "5y", "10y", "15y", "25y"}),
+    "horizon_bucket": frozenset({"mixed", "5y", "10y", "15y", "25y"}),
+    "family_mix": frozenset({"pairs", "lead_lag", "custom"}),
+    "sector": frozenset({"all", "unclassified"} | set(SECTOR_BUCKETS)),
+    "channel": frozenset({"email", "rss", "api"}),
+    "outcome": frozenset({
+        "granted",
+        "denied_prereq",
+        "denied_ratelimit",
+        "denied_unverifiable",
+        "flagged",
+        "revoked",
+    }),
+    "reason": frozenset({
+        "honeypot_account",
+        "velocity_cluster",
+        "device_ratelimit",
+        "unverifiable_post",
+    }),
+    "cost_source": frozenset({"conservative_bound", "data_estimate"}),
+    "half_spread_proxy": frozenset({
+        "max(liquidity_concentration, dispersion)",
+        "liquidity_concentration",
+        "dispersion",
+        "conservative_bound",
+    }),
     "tier": frozenset({"bronze", "silver", "gold", "platinum"}),
     "decayed_from": frozenset({"bronze", "silver", "gold", "platinum"}),
     "vault_state": frozenset({
@@ -259,6 +287,24 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
         "horizon_15y_top1k",
         "horizon_25y_top1k",
     }),
+    "effective_scope_id": frozenset({
+        "free_1y_top1k",
+        "free_5y_top1k",
+        "pro_full",
+        "registry_depth",
+        "research_5y_top1k",
+        "synthetic_1y",
+        "synthetic_5y",
+        "synthetic_horizon_5y",
+        "synthetic_horizon_10y",
+        "synthetic_horizon_15y",
+        "synthetic_horizon_25y",
+        "synthetic_registry_depth",
+        "horizon_5y_top1k",
+        "horizon_10y_top1k",
+        "horizon_15y_top1k",
+        "horizon_25y_top1k",
+    }),
     "id": _VALID_SUBSPACE_SEGMENTS,
     "mode": frozenset({
         "direct",
@@ -288,7 +334,19 @@ _ENUM_FIELD_ALLOWLISTS: dict[str, frozenset[str]] = {
 
 _OPAQUE_ID_REGEXES: dict[str, re.Pattern[str]] = {
     "user_id": re.compile(r"^(?:u-[0-9a-f]{4,64}|operator)$"),
-    "handle": re.compile(r"^(?:u-[0-9a-f]{4,64}|operator)$"),
+    "handle": re.compile(r"^(?:u-[0-9a-f]{4,64}|operator|public)$"),
+    "deck_id": re.compile(r"^deck-[0-9a-f]{16,64}$"),
+    "member_card_ids": re.compile(r"^card-[0-9a-f]{4,64}(?::g\d+)?$"),
+    "rss_token": re.compile(r"^rss_[A-Za-z0-9_-]{16,96}$"),
+    "feed_url": re.compile(r"^/api/feeds/rss/rss_[A-Za-z0-9_-]{16,96}$"),
+    "share_url": re.compile(r"^/cards/card-[0-9a-f]{4,64}(?::g\d+)?/face$"),
+    "png_url": re.compile(
+        r"^/api/(?:public/)?cards/card-[0-9a-f]{4,64}(?::g\d+)?/face\.png(?:\?scale=[12])?$"
+    ),
+    "attribution_tag": re.compile(r"^#SIFT$"),
+    "webhook_url": re.compile(
+        r"^https?://[a-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$"
+    ),
     "session_token": re.compile(r"^[A-Za-z0-9_-]{24,128}$"),
     "run_id": re.compile(r"^run-(?:[0-9a-f]{6,48}|orphan-\d+)$"),
     "trial_id": re.compile(r"^trial-[0-9a-z-]{1,64}$"),
@@ -362,6 +420,11 @@ def _validate_subspace_filter(value: str) -> bool:
     return False
 
 
+_DECK_BUCKET_LABEL_RE = re.compile(
+    r"^(?:n(?:5|10|20|50|100)_[a-z0-9_]+|custom_n\d+)$"
+)
+
+
 def _validate_machine_token(key_name: str | None, value: str, path: str) -> bool:
     """Validate structured machine enums and opaque IDs fail-closed.
 
@@ -371,10 +434,16 @@ def _validate_machine_token(key_name: str | None, value: str, path: str) -> bool
     Raises :class:`ComplianceError` if a machine field contains an unexpected
     or non-conforming token.
     """
-    # Glossary tooltips map human terms (including "tier") to English prose —
-    # never treat glossary values as machine enum tokens.
-    if ".glossary." in path:
+    # Glossary tooltips map human terms (including "tier" and "bucket") to
+    # English prose — never treat glossary values as machine enum tokens.
+    if ".glossary." in path or ".decks_glossary." in path:
         return False
+    if key_name == "bucket":
+        if value in _ENUM_FIELD_ALLOWLISTS["bucket"] or _DECK_BUCKET_LABEL_RE.match(value):
+            return True
+        raise ComplianceError(
+            f"invalid enum token at {path}", rule="invalid_machine_token"
+        )
     if key_name == "subspace_filter":
         if not _validate_subspace_filter(value):
             raise ComplianceError(
@@ -411,11 +480,11 @@ def assert_no_tickers(
             )
     if extra_symbols:
         # Mask sentence-initial English indefinite article "A <lowercase>" and
-        # SIFT's legal deck-grade phrase "ranked F to S" so real single-letter
-        # tickers (A, F, S) still fail closed everywhere else while mandated
-        # legal UI copy never trips the warehouse guard.
-        text_for_a: str | None = None
-        text_for_fs: str | None = None
+        # SIFT's exact canonical deck-grade phrases ("ranked F to S", "F-S rank",
+        # "B — ...", "(F, D, C, B, A, S)") so real single-letter tickers
+        # (A, B, C, D, F, S) still fail closed everywhere else while mandated
+        # legal/deck UI copy never trips the warehouse guard.
+        text_for_rank: str | None = None
         for sym in extra_symbols:
             clean = strip_exchange_suffix(str(sym)).strip()
             if not clean:
@@ -423,16 +492,25 @@ def assert_no_tickers(
             if len(clean) == 1:
                 upper_c = clean.upper()
                 hay = text
-                if upper_c == "A":
-                    if text_for_a is None:
-                        text_for_a = re.sub(r"(^|[.!?]\s+)A(?=\s+[a-z])", r"\1 ", text)
-                    hay = text_for_a
-                elif upper_c in ("F", "S"):
-                    if text_for_fs is None:
-                        text_for_fs = re.sub(
-                            r"\branked\s+F\s+to\s+S\b", "ranked   to  ", text
+                if upper_c in ("A", "B", "C", "D", "F", "S"):
+                    if text_for_rank is None:
+                        t = re.sub(r"(^|[.!?]\s+)A(?=\s+[a-z])", r"\1 ", text)
+                        t = re.sub(r"\branked\s+F\s+to\s+S\b", "ranked   to  ", t)
+                        t = re.sub(
+                            r"(^|\s)[FDCBAS](?=\s+—\s+)", r"\1 ", t
                         )
-                    hay = text_for_fs
+                        t = re.sub(
+                            r"\bF[–-]S(?=\s+(?:rank|evidence\s+ranks?)\b)",
+                            "   ",
+                            t,
+                        )
+                        t = re.sub(
+                            r"\(F,\s*D,\s*C,\s*B,\s*A,\s*S\)",
+                            "( ,  ,  ,  ,  ,  )",
+                            t,
+                        )
+                        text_for_rank = t
+                    hay = text_for_rank
                 if re.search(rf"(?<![A-Za-z0-9_]){re.escape(upper_c)}(?![A-Za-z0-9_])", hay):
                     raise ComplianceError(
                         f"warehouse symbol detected at {path}", rule="warehouse_symbol"

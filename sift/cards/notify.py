@@ -179,7 +179,7 @@ def copy_for_event(event: str, card, detail: dict | None = None) -> str:
         thr = detail.get("threshold")
         mag = ""
         if stat is not None and thr is not None:
-            mag = (f" The monitored spread is at magnitude {stat} against its "
+            mag = (f" The monitored spread is at magnitude {stat} vs its "
                    f"pre-registered entry band of {thr} (magnitude only — the "
                    f"event carries no sign and no leg).")
         text = (
