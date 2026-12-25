@@ -58,8 +58,18 @@ def _write_eod_symbol(
 def _seed_pit_warehouse(wh_root: Path, *, n_bars: int = 320, extra_post_asof: int = 10) -> str:
     """Seed a warehouse with clean, delisted, quarantined, and low-ADV symbols
     and run `data.universe.main` to produce real PIT + quarantine artifacts."""
+    from data.dollar_volume import _observed_fixed_holiday, us_only_holidays
+
     rng = np.random.Generator(np.random.PCG64(99))
-    all_dates = pd.bdate_range("2022-01-03", periods=n_bars + extra_post_asof)
+    raw_dates = pd.bdate_range("2022-01-03", periods=n_bars + extra_post_asof + 30)
+    us_hols: set = set()
+    for y in range(int(raw_dates[0].year), int(raw_dates[-1].year) + 2):
+        us_hols.update(us_only_holidays(y))
+        us_hols.add(_observed_fixed_holiday(y, 1, 1))
+        us_hols.add(_observed_fixed_holiday(y, 12, 25))
+    all_dates = pd.DatetimeIndex([d for d in raw_dates if d.date() not in us_hols])[
+        : n_bars + extra_post_asof
+    ]
     asof = all_dates[n_bars - 1].strftime("%Y-%m-%d")
 
     f1 = np.cumsum(rng.normal(0.0, 0.01, len(all_dates)))
