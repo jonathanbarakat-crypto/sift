@@ -14,7 +14,7 @@ from data import universe as pit_universe
 from data import warehouse as wh
 from sift.web.app import create_app
 from sift.web.compliance import ComplianceError, guard_api_payload
-from sift.web.mining import PairCatalog
+from sift.web.mining import PairCatalog, _load_delist_preserving_panel
 
 
 @pytest.fixture(autouse=True)
@@ -260,3 +260,54 @@ def test_production_requires_non_research_pit_manifest_and_exposes_clean_catalog
         }
         for sym in ("AAPL", "MSFT", "JPM", "DLIST", "BADQ", "LOWV"):
             assert sym not in r_cat.text
+
+
+def test_load_delist_preserving_panel_drops_rogue_closure_date(tmp_path: Path):
+    """A single stray bar on a market-closure date must not insert an internal
+    NaN across all other symbols in a >= 10 symbol panel, while preserving
+    trailing delist NaNs and leaving small (< 10 symbol) panels untouched."""
+    wh_root = tmp_path / "wh_rogue"
+    base_dates = pd.bdate_range("2020-01-02", periods=60)
+    rogue_date = pd.Timestamp("2020-02-08")  # Saturday (non-trading closure date)
+    assert rogue_date not in base_dates
+    dates_with_rogue = base_dates.insert(26, rogue_date)
+    rng = np.random.Generator(np.random.PCG64(17))
+
+    syms_12: list[str] = []
+    for i in range(12):
+        sym = f"SYM{i:02d}"
+        syms_12.append(sym)
+        if i == 0:
+            # Single constituent with stray bar on rogue closure date
+            px = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, len(dates_with_rogue))))
+            _write_eod_symbol(wh_root, sym, dates_with_rogue, px)
+        elif i == 11:
+            # Delisted constituent ending 15 bars before panel end
+            d_len = len(base_dates) - 15
+            px = 80.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, d_len)))
+            _write_eod_symbol(wh_root, sym, base_dates[:d_len], px)
+        else:
+            px = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, len(base_dates))))
+            _write_eod_symbol(wh_root, sym, base_dates, px)
+
+    arr, kept, delist_idx = _load_delist_preserving_panel(
+        str(wh_root), syms_12, exchange="US"
+    )
+    assert arr.shape == (len(base_dates), 12)
+    assert len(kept) == 12
+    # Zero internal NaNs for all 11 non-delisted constituents
+    for j in range(11):
+        assert np.all(np.isfinite(arr[:, j]))
+        assert int(delist_idx[j]) == len(base_dates)
+    # Delisted constituent retains trailing NaNs and exact delist_idx < T
+    del_j = kept.index("SYM11")
+    assert int(delist_idx[del_j]) == len(base_dates) - 15
+    assert np.all(np.isfinite(arr[: len(base_dates) - 15, del_j]))
+    assert np.all(np.isnan(arr[len(base_dates) - 15 :, del_j]))
+
+    # Small (< 10 symbol) panels are left untouched
+    arr_small, kept_small, _ = _load_delist_preserving_panel(
+        str(wh_root), syms_12[:4], exchange="US"
+    )
+    assert len(kept_small) == 4
+    assert arr_small.shape == (len(dates_with_rogue), 4)
