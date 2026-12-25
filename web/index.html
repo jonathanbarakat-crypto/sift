@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400..900&family=Spectral:ital,wght@0,300;0,400;0,600;1,400&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="landing_extra.css">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230A0C12'/%3E%3Cpath d='M8 22 L16 9 L24 22' stroke='%237FB4C9' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='22' r='2.4' fill='%239BC53D'/%3E%3C/svg%3E">
 </head>
 <body>
@@ -20,6 +21,8 @@
       </a>
       <nav class="nav-links" aria-label="Sections">
         <a href="#how">How it works</a>
+        <a href="#teaser">Synthetic teaser</a>
+        <a href="/calculator">DSR / PBO calculator</a>
         <a href="#registry">The registry</a>
         <a href="#honesty">What we don't do</a>
         <a href="/app" class="nav-keep">Beta invite login</a>
@@ -45,6 +48,34 @@
           <a class="btn btn-ghost" href="#how">See how it works</a>
         </div>
         <p class="hero-note">No raw market data ever reaches your browser. You get derived outputs only &mdash; and you execute with your own methods.</p>
+      </div>
+    </section>
+
+    <!-- ============ REGISTRY KILL-COUNTER STRIP (progressive enhancement) ============ -->
+    <section id="registry-kill-strip" class="kill-strip-section hidden" aria-label="Public trial registry statistics">
+      <div class="wrap">
+        <div class="kill-strip-head">
+          <span class="kill-strip-label">Public trial registry · live aggregate counts</span>
+          <span class="kill-strip-note">Every pre-registered trial logged — kills included</span>
+        </div>
+        <div class="kill-strip-grid">
+          <div class="kill-metric is-total">
+            <span class="kill-metric-num" id="ks-total-trials">0</span>
+            <span class="kill-metric-label">Total trials logged</span>
+          </div>
+          <div class="kill-metric is-killed">
+            <span class="kill-metric-num" id="ks-total-killed">0</span>
+            <span class="kill-metric-label">Total killed</span>
+          </div>
+          <div class="kill-metric is-survivors">
+            <span class="kill-metric-num" id="ks-total-survivors">0</span>
+            <span class="kill-metric-label">Total survivors</span>
+          </div>
+          <div class="kill-metric is-rate">
+            <span class="kill-metric-num" id="ks-kill-rate">0.0%</span>
+            <span class="kill-metric-label">Overall kill rate</span>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -75,6 +106,91 @@
             <p>Surviving patterns become saved connections with live signal matching and decay monitoring. SIFT tells you what survived everything tried &mdash; what you do with it is yours.</p>
           </li>
         </ol>
+      </div>
+    </section>
+
+    <!-- ============ INTERACTIVE SYNTHETIC TEASER ============ -->
+    <section id="teaser" class="section section-alt">
+      <div class="wrap">
+        <h2>Interactive synthetic gauntlet teaser</h2>
+        <p class="section-intro">
+          Try four deterministic synthetic fixtures right in your browser &mdash; zero network calls,
+          zero vendor data, zero tickers. Most candidates die at the gate; that kill rate is the product.
+        </p>
+
+        <div id="teaser-app" class="teaser-shell">
+          <div class="teaser-topbar">
+            <span class="synthetic-badge">Synthetic fixture · client-side only</span>
+            <span class="teaser-horizon-tag" id="teaser-horizon-tag">10Y · 2,520 bars</span>
+          </div>
+
+          <div id="teaser-presets" class="teaser-presets" role="group" aria-label="Synthetic teaser presets"></div>
+
+          <div class="teaser-controls">
+            <div class="teaser-meta">
+              <span class="teaser-meta-title" id="teaser-meta-title">Planted Cointegrated Pair</span>
+              <span class="teaser-meta-sub" id="teaser-meta-sub">Pairs (synthetic stationary spread) · 10Y · 2,520 bars</span>
+            </div>
+            <button type="button" class="btn btn-brass" id="teaser-run-btn">Run synthetic teaser</button>
+          </div>
+
+          <div class="teaser-progress-track" aria-hidden="true">
+            <div class="teaser-progress-fill" id="teaser-progress-fill"></div>
+          </div>
+
+          <div class="ceremony-bar teaser-ceremony" aria-label="Three-segment ceremony status">
+            <div class="ceremony-seg" id="teaser-seg-flicker">
+              <strong>1 · Flicker</strong>
+              <span id="teaser-seg-flicker-note">Awaiting synthetic run</span>
+            </div>
+            <div class="ceremony-seg" id="teaser-seg-amber">
+              <strong>2 · Amber control</strong>
+              <span id="teaser-seg-amber-note">Awaiting synthetic run</span>
+            </div>
+            <div class="ceremony-seg" id="teaser-seg-s5">
+              <strong>3 · Horizon validation</strong>
+              <span id="teaser-seg-s5-note">Awaiting synthetic run</span>
+            </div>
+          </div>
+
+          <div class="teaser-stages-row">
+            <div class="stages" id="teaser-stages" aria-label="Gauntlet stage chips"></div>
+          </div>
+
+          <div class="verdict-box" id="teaser-verdict-box" role="status" aria-live="polite">
+            <div class="teaser-verdict-head">
+              <span class="teaser-verdict-title" id="teaser-verdict-title">Ready to run synthetic gauntlet</span>
+              <span class="pill inf" id="teaser-verdict-badge">SYNTHETIC · IDLE</span>
+            </div>
+            <p class="teaser-verdict-body" id="teaser-verdict-body">
+              Select any preset above and click Run synthetic teaser to step through the three-segment ceremony and inspect deterministic survival facts.
+            </p>
+            <div class="teaser-facts-grid" id="teaser-facts-grid"></div>
+            <ul class="teaser-detail-list" id="teaser-detail-list"></ul>
+          </div>
+
+          <p class="teaser-disclaimer">Synthetic demonstration — zero real market data, zero tickers, SIFT does not trade.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ CALCULATOR LEAD MAGNET ============ -->
+    <section class="section">
+      <div class="wrap">
+        <div class="calc-callout">
+          <div class="calc-callout-copy">
+            <p class="eyebrow">Free browser tool · zero uploads</p>
+            <h2>Adjust your own Sharpe for multiple testing</h2>
+            <p>
+              Open the standalone DSR, MinTRL, horizon-hurdle, and CSCV PBO calculator. Exact numerical parity
+              with the SIFT statistical gauntlet, running 100% client-side with zero network calls.
+            </p>
+          </div>
+          <div class="calc-callout-actions">
+            <a class="btn btn-primary" href="/calculator">Open DSR / PBO calculator</a>
+            <a class="btn btn-ghost" href="#beta">Join the waitlist</a>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -165,6 +281,7 @@
     </div>
   </footer>
 
+  <script src="teaser.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

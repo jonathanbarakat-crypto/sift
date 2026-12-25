@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SIFT — DSR, MinTRL &amp; CSCV PBO Calculator</title>
+  <meta name="description" content="Client-side Deflated Sharpe Ratio (DSR), Minimum Track Record Length (MinTRL), horizon hurdle, and CSCV PBO calculator with exact parity to the SIFT gauntlet.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400..900&family=Spectral:ital,wght@0,300;0,400;0,600;1,400&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/landing_extra.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230A0C12'/%3E%3Cpath d='M8 22 L16 9 L24 22' stroke='%237FB4C9' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='22' r='2.4' fill='%239BC53D'/%3E%3C/svg%3E">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="/" aria-label="SIFT home">
+        <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#12161F"/><path d="M8 22 L16 9 L24 22" stroke="#7FB4C9" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="22" r="2.4" fill="#9BC53D"/></svg>
+        <span>SIFT</span>
+      </a>
+      <nav class="nav-links" aria-label="Calculator navigation">
+        <a href="/#teaser">Synthetic teaser</a>
+        <a href="/#how">How it works</a>
+        <a href="/app" class="nav-keep">Beta invite login</a>
+        <a href="/#beta" class="nav-cta">Join the waitlist</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="calc-hero">
+      <div class="wrap">
+        <p class="eyebrow">100% in-browser · Zero network calls · Exact gauntlet parity</p>
+        <h1>DSR, MinTRL &amp; CSCV PBO Calculator</h1>
+        <p class="lede">
+          Check selection-bias deflation, minimum track record length, Bayesian horizon hurdles, and
+          combinatorially symmetric cross-validation (CSCV) overfitting probability locally in your browser.
+          Nothing is uploaded and nothing leaves your device.
+        </p>
+        <div class="hero-actions" style="margin-bottom: 0;">
+          <a class="btn btn-ghost btn-sm" href="/#beta">Back to SIFT waitlist</a>
+          <a class="btn btn-ghost btn-sm" href="#pbo-sim">Jump to CSCV PBO simulator</a>
+          <a class="btn btn-ghost btn-sm" href="#hurdles">Horizon hurdle table</a>
+        </div>
+      </div>
+    </section>
+
+    <div class="calc-main">
+      <div class="wrap">
+        <!-- ==================== DSR & MinTRL WORKBENCH ==================== -->
+        <div class="calc-workbench">
+          <form id="dsr-calc-form" class="calc-card" novalidate>
+            <div class="calc-card-head">
+              <h2>Deflated Sharpe inputs</h2>
+              <div class="seg-toggle" role="group" aria-label="Sharpe input units">
+                <button type="button" class="active" data-unit-mode="annualized" aria-pressed="true">Annualized</button>
+                <button type="button" data-unit-mode="per_bar" aria-pressed="false">Per-bar</button>
+              </div>
+            </div>
+
+            <div class="calc-fields">
+              <div class="calc-field">
+                <label for="calc-sr" id="lbl-sr">Annualized Sharpe (SR_ann)</label>
+                <input class="input" id="calc-sr" type="number" step="0.01" value="1.50">
+                <span class="calc-help" id="help-sr">Auto-converted internally to per-bar: SR_ann / sqrt(252).</span>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-v" id="lbl-v">Stratum Sharpe variance (V_ann)</label>
+                <input class="input" id="calc-v" type="number" step="0.001" min="0" value="0.25">
+                <span class="calc-help" id="help-v">Variance of annualized SR across trials (e.g. 0.25 = std 0.50). Converted internally by / 252.</span>
+              </div>
+
+              <div class="calc-field span-2">
+                <label for="calc-t">Observations (T daily bars)</label>
+                <input class="input" id="calc-t" type="number" step="1" min="2" value="1260">
+                <div class="horizon-chips" role="group" aria-label="Canonical horizon bar counts">
+                  <button type="button" class="horizon-chip active" data-horizon-bars="1260">5Y · 1,260</button>
+                  <button type="button" class="horizon-chip" data-horizon-bars="2520">10Y · 2,520</button>
+                  <button type="button" class="horizon-chip" data-horizon-bars="3780">15Y · 3,780</button>
+                  <button type="button" class="horizon-chip" data-horizon-bars="6300">25Y · 6,300</button>
+                </div>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-m">Raw trial count (M)</label>
+                <input class="input" id="calc-m" type="number" step="1" min="1" value="120">
+                <span class="calc-help">Total pre-registered trials in the same scope stratum (kills included).</span>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-rho">Average correlation (rho_bar)</label>
+                <input class="input" id="calc-rho" type="number" step="0.01" min="0" max="1" value="0.50">
+                <span class="calc-help">DSR Appendix A.3 inter-trial correlation. Clipped to [0, 1).</span>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-skew">Skewness (g3)</label>
+                <input class="input" id="calc-skew" type="number" step="0.05" value="-0.20">
+                <span class="calc-help">Sample standardized third moment (0.0 for Gaussian).</span>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-kurt">RAW kurtosis (g4, non-excess)</label>
+                <input class="input" id="calc-kurt" type="number" step="0.1" value="4.00">
+                <span class="calc-help">Use raw 4th moment: Gaussian = 3.0 (not 0.0).</span>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-teff">Optional T_eff (autocorr adj.)</label>
+                <input class="input" id="calc-teff" type="number" step="1" min="2" placeholder="blank = iid T">
+                <span class="calc-help">Leave blank for iid sqrt(T - 1); supply effective sample size for serial correlation.</span>
+              </div>
+
+              <div class="calc-field">
+                <label for="calc-sig">Significance level (α) for MinTRL</label>
+                <input class="input" id="calc-sig" type="number" step="0.01" min="0.001" max="0.499" value="0.05">
+                <span class="calc-help">One-sided significance level (0.05 corresponds to z = 1.6449).</span>
+              </div>
+            </div>
+
+            <div id="calc-error" class="calc-error hidden" role="alert"></div>
+          </form>
+
+          <section class="calc-card" aria-label="Calculated statistical outputs">
+            <div class="calc-card-head">
+              <h2>Gauntlet parity readout</h2>
+              <span class="pill inf">Per-bar internal math</span>
+            </div>
+
+            <div class="calc-kpi-hero" id="out-dsr-hero">
+              <div>
+                <span class="calc-stat-label">Deflated Sharpe Ratio (DSR)</span>
+                <div class="calc-kpi-big" id="out-dsr">—</div>
+                <div class="calc-kpi-sub" id="out-dsr-sub">Enter valid parameters</div>
+              </div>
+              <span class="pill inf" id="out-dsr-badge">WAITING</span>
+            </div>
+
+            <div class="calc-results-grid">
+              <div class="calc-stat">
+                <span class="calc-stat-label">Benchmark SR* (E[max SR])</span>
+                <span class="calc-stat-val" id="out-sr-star">—</span>
+                <span class="calc-stat-note" id="out-sr-star-note">—</span>
+              </div>
+
+              <div class="calc-stat">
+                <span class="calc-stat-label">Implied independent N_eff</span>
+                <span class="calc-stat-val" id="out-neff">—</span>
+                <span class="calc-stat-note" id="out-neff-note">—</span>
+              </div>
+
+              <div class="calc-stat">
+                <span class="calc-stat-label">MinTRL (vs T)</span>
+                <span class="calc-stat-val" id="out-mintrl">—</span>
+                <span class="calc-stat-note" id="out-mintrl-note">—</span>
+              </div>
+
+              <div class="calc-stat">
+                <span class="calc-stat-label">PSR versus zero</span>
+                <span class="calc-stat-val" id="out-psr0">—</span>
+                <span class="calc-stat-note">Unadjusted baseline benchmark SR* = 0</span>
+              </div>
+
+              <div class="calc-stat">
+                <span class="calc-stat-label">Per-bar V used</span>
+                <span class="calc-stat-val" id="out-v-used">—</span>
+                <span class="calc-stat-note" id="out-v-used-note">—</span>
+              </div>
+
+              <div class="calc-stat">
+                <span class="calc-stat-label">Candidate SR_hat</span>
+                <span class="calc-stat-val" id="out-sr-hat">—</span>
+                <span class="calc-stat-note" id="out-sr-hat-note">—</span>
+              </div>
+            </div>
+
+            <div class="calc-formula-note">
+              N_eff = rho_bar + (1 - rho_bar) * M &nbsp;|&nbsp;
+              V_floor = (1 + sr_bar^2 / 2) / T<br>
+              SR* = sqrt(V) * ((1 - gamma) * Phi^-1(1 - 1/n) + gamma * Phi^-1(1 - 1/(n * e)))<br>
+              MinTRL = 1 + (1 - g3 * sr + (g4 - 1) * sr^2 / 4) * (Phi^-1(1 - α) / sr)^2
+            </div>
+          </section>
+        </div>
+
+        <!-- ==================== HORIZON HURDLE TABLE ==================== -->
+        <section id="hurdles" class="calc-card">
+          <div class="calc-card-head">
+            <h2>Canonical Bayesian horizon hurdles (v4.4)</h2>
+            <span class="pill inf">Prior σ_0 = 0.50 · Y_0 = 4.0y · Anchor = 25Y</span>
+          </div>
+          <p class="serif" style="color: var(--ink-dim); font-size: 0.94rem; margin-bottom: 14px;">
+            Constant, N-independent credibility-scaled |t| thresholds computed from
+            <span class="mono">B * sqrt((1 + 4 / Y) / (1 + 4 / 25))</span> so every horizon demands
+            identical Bayesian posterior certainty (Silver/Gold: 99.73%; Platinum: 99.990%).
+          </p>
+          <div class="table-scroll">
+            <table class="hurdle-table">
+              <thead>
+                <tr>
+                  <th>Horizon</th>
+                  <th>Silver/Gold |t| (B=3.0)</th>
+                  <th>Min SR_ann (S/G)</th>
+                  <th>Platinum |t| (B=4.0)</th>
+                  <th>Min SR_ann (Plat)</th>
+                  <th>CSCV S</th>
+                </tr>
+              </thead>
+              <tbody id="hurdle-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ==================== CSCV PBO SIMULATOR ==================== -->
+        <section id="pbo-sim" class="calc-card">
+          <div class="calc-card-head">
+            <h2>CSCV PBO grid simulator</h2>
+            <span class="synthetic-badge">Synthetic defaults · In-browser only</span>
+          </div>
+          <p class="serif" style="color: var(--ink-dim); font-size: 0.94rem; margin-bottom: 10px;">
+            Paste a numeric CSV grid of T rows (observations) by K columns (configuration series).
+            Splits rows into S equal contiguous blocks and computes the exact Bailey et al. (2016/17)
+            logit <span class="mono">log((rank + 0.5) / (K - rank - 0.5))</span> with 0-based best rank
+            and mid-rank ties. <span class="mono">PBO = P(λ &gt;= 0)</span>.
+          </p>
+
+          <textarea id="pbo-csv" class="pbo-textarea" aria-label="CSCV CSV series matrix" spellcheck="false"></textarea>
+
+          <div class="pbo-toolbar">
+            <label class="pbo-select-wrap" for="pbo-s">
+              <span>Blocks S</span>
+              <select id="pbo-s" class="input">
+                <option value="4">4 (6 splits)</option>
+                <option value="6">6 (20 splits)</option>
+                <option value="8" selected>8 (70 splits)</option>
+                <option value="10">10 (252 splits)</option>
+                <option value="12">12 (924 splits)</option>
+                <option value="16">16 (12,870 splits)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="pbo-run-btn">Compute PBO</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="pbo-load-noise">Load synthetic noise</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="pbo-load-edge">Load synthetic persistent edge</button>
+          </div>
+
+          <div id="pbo-error" class="calc-error hidden" role="alert"></div>
+
+          <div class="calc-kpi-hero" style="margin-top: 12px; margin-bottom: 0;">
+            <div>
+              <span class="calc-stat-label">Estimated PBO = P(λ &gt;= 0)</span>
+              <div class="calc-kpi-big" id="out-pbo">—</div>
+              <div class="calc-kpi-sub" id="out-pbo-meta">—</div>
+            </div>
+            <span class="pill inf" id="out-pbo-badge">READY</span>
+          </div>
+
+          <div class="pbo-hist-wrap">
+            <div class="pbo-hist-title">Out-of-sample rank logit (λ) distribution · shaded right of 0.0 counts toward PBO</div>
+            <svg id="pbo-hist-svg" class="pbo-hist-svg" viewBox="0 0 480 132" role="img" aria-label="CSCV logit histogram"></svg>
+          </div>
+
+          <p class="teaser-disclaimer">
+            Local statistical calculator only — zero server calls, zero tickers, SIFT does not trade.
+            When you are ready to test hypotheses inside a pre-registered trial registry,
+            <a href="/#beta" style="color: var(--accent);">request a beta invite on the landing page</a>.
+          </p>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <span class="brand-footer">SIFT</span>
+      <p>SIFT mines patterns server-side; it does not trade. This calculator runs locally in your browser for statistical literacy — survival facts only.</p>
+      <p class="fine-print">&copy; 2026 SIFT. Not investment advice. Signals only, never execution.</p>
+    </div>
+  </footer>
+
+  <script src="/dsr-calculator.js"></script>
+</body>
+</html>
