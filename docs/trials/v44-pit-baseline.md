@@ -135,7 +135,7 @@ Selection policy: `pairs` evaluates the top `200` non-duplicate pairs by `|corr|
 **Aggregate totals:** `1,600` trials → **`1,599` killed (`99.94%`)**, **`1` Bronze survivor** (`0` Silver, `0` Gold, `0` Platinum, `0` `validated-green`).
 
 - **Sole survivor (`pairs`, `horizon_25y_top1k`, `trial-000800`, Bronze `on-watch-amber-s4-evidence`):**
-  Passed S0 (estimated half-life `10.32` bars), S1 (`2.0128` vs bar `2.0`), and S2 (`p = 0.03996` vs `0.05` across `1,000` block perms). It **failed** S3 (`DSR = 2.50e-8` vs `0.95`, `n_eff = 135.45`, `rho_bar = 0.3244`) and **failed** S4 (`t_net = -0.5381` vs `3.0`); S5 remained `pending`. On the frozen `252`-bar holdout it recorded `t_net = +0.3764` (`1/1` positive, inconclusive magnitude).
+  Passed S0 (estimated half-life `10.32` bars), S1 (`2.0128` vs bar `2.0`), and S2 (`p = 0.03996` vs `0.05` across `1,000` block perms). It **failed** S3 (`DSR = 2.50e-8` vs `0.95`, `n_eff = 135.45`, `rho_bar = 0.3244`) and **failed** S4 (`sr_ann = -0.5381`, `t_net = -2.6903` vs `3.0`, `pbo = 0.7819` vs `0.50`); S5 remained `pending`. On the frozen `252`-bar holdout it recorded `t_net = +0.3764` (`1/1` positive, inconclusive magnitude).
 - **Decision #5 Bronze anti-flood floor validated on real data:**
   Across all four horizons, **`41/41`** `lead_lag` trials that passed S2 (`6` at `5Y`, `8` at `10Y`, `11` at `15Y`, `16` at `25Y`) were stopped by `bronze_floor_not_met` before minting a Bronze card.
 - **S6 ranked decks (`s6_decks: []`):**
