@@ -1,0 +1,36 @@
+{$SIFT_DOMAIN} {
+    request_body {
+        max_size 1MB
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    log {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request>headers>Authorization delete
+                request>headers>Cookie delete
+                resp_headers>Set-Cookie delete
+            }
+        }
+    }
+
+    # SSE mining progress streams: disable proxy buffering and compression.
+    handle /api/mining/runs/* {
+        reverse_proxy sift-web:8080 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        encode zstd gzip
+        reverse_proxy sift-web:8080
+    }
+}

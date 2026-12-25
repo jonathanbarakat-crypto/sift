@@ -1,0 +1,111 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      SIFT_DOMAIN: "${SIFT_DOMAIN:?must be set}"
+    depends_on:
+      sift-web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  sift-web:
+    image: sift-beta:prod
+    build:
+      context: .
+      dockerfile: Dockerfile
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${SIFT_DATA_DIR:-/srv/sift/data}:/app/data
+      - ${SIFT_WAREHOUSE_DIR:-/srv/sift/warehouse}:/app/warehouse:ro
+    mem_limit: 4g
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    environment:
+      SIFT_ENV: "production"
+      SIFT_DATA_DIR: "/app/data"
+      SIFT_WAREHOUSE_DIR: "/app/warehouse"
+      SIFT_CARD_SECRET: "${SIFT_CARD_SECRET:?must be set}"
+      SIFT_CARD_HMAC_SECRET: "${SIFT_CARD_SECRET:?must be set}"
+      SIFT_TRUSTED_PROXIES: "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8"
+      SIFT_ALLOWED_ORIGINS: "https://${SIFT_DOMAIN:?must be set}"
+      SIFT_EODHD_BETA_LICENSE_CONFIRMED: "${SIFT_EODHD_BETA_LICENSE_CONFIRMED:-0}"
+      SIFT_CARDS_V4_1: "${SIFT_CARDS_V4_1:-1}"
+      SIFT_DECKS_V4_2: "${SIFT_DECKS_V4_2:-1}"
+      SIFT_FAMILY_LEAD_LAG: "${SIFT_FAMILY_LEAD_LAG:-1}"
+
+  sift-nightly:
+    profiles:
+      - ops
+    image: sift-beta:prod
+    build:
+      context: .
+      dockerfile: Dockerfile
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${SIFT_DATA_DIR:-/srv/sift/data}:/app/data
+      - ${SIFT_WAREHOUSE_DIR:-/srv/sift/warehouse}:/app/warehouse:ro
+      - ${SIFT_BACKUP_DIR:-/srv/sift/backups}:/app/backups
+    mem_limit: 4g
+    restart: "no"
+    environment:
+      SIFT_ENV: "production"
+      SIFT_DATA_DIR: "/app/data"
+      SIFT_WAREHOUSE_DIR: "/app/warehouse"
+      SIFT_CARD_SECRET: "${SIFT_CARD_SECRET:?must be set}"
+      SIFT_CARD_HMAC_SECRET: "${SIFT_CARD_SECRET:?must be set}"
+      SIFT_TRUSTED_PROXIES: "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8"
+      SIFT_ALLOWED_ORIGINS: "https://${SIFT_DOMAIN:?must be set}"
+      SIFT_EODHD_BETA_LICENSE_CONFIRMED: "${SIFT_EODHD_BETA_LICENSE_CONFIRMED:-0}"
+      SIFT_CARDS_V4_1: "${SIFT_CARDS_V4_1:-1}"
+      SIFT_DECKS_V4_2: "${SIFT_DECKS_V4_2:-1}"
+      SIFT_FAMILY_LEAD_LAG: "${SIFT_FAMILY_LEAD_LAG:-1}"
+    command:
+      [
+        "python",
+        "-m",
+        "sift.engine.nightly",
+        "--data-dir",
+        "/app/data",
+        "--warehouse",
+        "/app/warehouse",
+        "--backup-dir",
+        "/app/backups",
+        "--validate-warehouse",
+        "--dispatch-webhooks",
+      ]
+
+volumes:
+  caddy_data:
+  caddy_config:

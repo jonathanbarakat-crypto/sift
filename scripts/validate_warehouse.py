@@ -20,10 +20,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -31,7 +36,7 @@ if REPO_ROOT not in sys.path:
 
 from data import universe as pit_universe  # noqa: E402
 from data import warehouse as wh  # noqa: E402
-from sift.web.mining import _resolve_warehouse_universe  # noqa: E402
+from sift.web.mining import _parquet_base_stem, _resolve_warehouse_universe  # noqa: E402
 
 DEFAULT_BELLWETHERS = ("AAPL", "MSFT", "NVDA", "AMZN", "BRK-A")
 
@@ -55,6 +60,91 @@ def _resolve_inside_universe(wh_root: Path, raw_path: Any) -> Path | None:
     return resolved
 
 
+def _check_calendar_breadth(
+    wh_root: Path,
+    resolved: Any,
+    *,
+    exchange: str = "US",
+    max_rogue_dates: int = 0,
+) -> tuple[bool, dict[str, Any]]:
+    """Count finite positive bars per YYYY-MM-DD across resolved PIT symbols
+    using a compact Counter (no dense matrix allocation), strictly ticker-free."""
+    ex_suffix = f".{exchange.upper()}"
+    asof_cut = str(resolved.asof)[:10] if resolved.asof else None
+    bounds_map = {str(k).upper(): v for k, v in (resolved.date_bounds or {}).items()}
+    date_counts: Counter[str] = Counter()
+    symbols_loaded = 0
+
+    for sym in resolved.symbols:
+        raw_stem = sym[: -len(ex_suffix)] if sym.upper().endswith(ex_suffix) else sym
+        base = _parquet_base_stem(raw_stem)
+        df = wh.read_parquet(wh.eod_parquet_path(str(wh_root), exchange, base))
+        if (df is None or df.empty) and base != sym:
+            df = wh.read_parquet(
+                wh.eod_parquet_path(str(wh_root), exchange, _parquet_base_stem(sym))
+            )
+        if df is None or df.empty or "date" not in df.columns or "adjusted_close" not in df.columns:
+            continue
+        dates = df["date"].astype(str).str.slice(0, 10)
+        adj = pd.to_numeric(df["adjusted_close"], errors="coerce")
+        s = pd.Series(adj.to_numpy(dtype=float, copy=False), index=dates.to_numpy())
+        s = s[~s.index.duplicated(keep="last")]
+        idx_str = s.index
+        if asof_cut is not None:
+            s = s[idx_str <= asof_cut]
+            idx_str = s.index
+        seg_bounds = bounds_map.get(sym.upper()) or bounds_map.get(raw_stem.upper())
+        if seg_bounds is not None:
+            b_lo, b_hi = seg_bounds
+            s = s[(idx_str >= b_lo) & (idx_str <= b_hi)]
+        if s.notna().sum() < 2:
+            continue
+        symbols_loaded += 1
+        vals = s.to_numpy(dtype=float, copy=False)
+        valid_mask = np.isfinite(vals) & (vals > 0.0)
+        for d in s.index[valid_mask]:
+            date_counts[str(d)] += 1
+
+    if len(resolved.symbols) < 10 or symbols_loaded < 10:
+        return True, {
+            "skipped_small_panel": True,
+            "symbols_checked": symbols_loaded,
+            "dates_checked": len(date_counts),
+            "median_breadth": None,
+            "min_breadth_threshold": None,
+            "rogue_dates": [],
+            "max_rogue_dates": int(max_rogue_dates),
+        }
+
+    if not date_counts:
+        return True, {
+            "symbols_checked": symbols_loaded,
+            "dates_checked": 0,
+            "median_breadth": 0.0,
+            "min_breadth_threshold": 0,
+            "rogue_dates": [],
+            "max_rogue_dates": int(max_rogue_dates),
+        }
+
+    pos_counts = np.fromiter(date_counts.values(), dtype=int)
+    median_breadth = float(np.median(pos_counts))
+    min_breadth = max(2, int(math.ceil(0.05 * median_breadth)))
+    rogue_dates = [
+        {"date": d, "active_count": int(c)}
+        for d, c in sorted(date_counts.items())
+        if c < min_breadth
+    ]
+    passed = len(rogue_dates) <= int(max_rogue_dates)
+    return passed, {
+        "symbols_checked": symbols_loaded,
+        "dates_checked": len(date_counts),
+        "median_breadth": median_breadth,
+        "min_breadth_threshold": min_breadth,
+        "rogue_dates": rogue_dates,
+        "max_rogue_dates": int(max_rogue_dates),
+    }
+
+
 def validate_warehouse(
     root: str,
     *,
@@ -65,6 +155,8 @@ def validate_warehouse(
     prior_manifest_path: str | None = None,
     max_quarantine_delta_pct: float = 10.0,
     skip_vintage_rehash: bool = False,
+    check_calendar_breadth: bool = False,
+    max_rogue_dates: int = 0,
 ) -> dict[str, Any]:
     """Run all production gates and return a structured report with ``ok: bool``."""
     wh_root = Path(root).resolve()
@@ -210,6 +302,16 @@ def validate_warehouse(
             {"prior": prev_q, "current": curr_q, "delta_pct": round(delta_pct, 2), "max_pct": max_quarantine_delta_pct},
         )
 
+    # 7. Optional calendar-breadth rogue closure-date check (ticker-free)
+    if check_calendar_breadth and resolved is not None:
+        cb_ok, cb_detail = _check_calendar_breadth(
+            wh_root,
+            resolved,
+            exchange=exchange,
+            max_rogue_dates=max_rogue_dates,
+        )
+        _record("calendar_breadth", cb_ok, cb_detail)
+
     return {
         "ok": len(failures) == 0,
         "warehouse": str(wh_root),
@@ -233,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prior-manifest", default=None, help="optional prior manifest.json for delta check")
     ap.add_argument("--max-quarantine-delta-pct", type=float, default=10.0)
     ap.add_argument("--skip-vintage-rehash", action="store_true", help="skip full sha256 walk (fast check)")
+    ap.add_argument("--check-calendar-breadth", action="store_true", help="check active symbol breadth per date for rogue closure bars")
+    ap.add_argument("--max-rogue-dates", type=int, default=0, help="maximum allowed rogue low-breadth calendar dates (default: 0)")
     args = ap.parse_args(argv)
 
     bellwethers = tuple(s.strip().upper() for s in args.bellwethers.split(",") if s.strip())
@@ -245,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         prior_manifest_path=args.prior_manifest,
         max_quarantine_delta_pct=args.max_quarantine_delta_pct,
         skip_vintage_rehash=args.skip_vintage_rehash,
+        check_calendar_breadth=args.check_calendar_breadth,
+        max_rogue_dates=args.max_rogue_dates,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["ok"] else 1

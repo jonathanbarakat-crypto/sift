@@ -657,6 +657,24 @@ def _resolve_warehouse_universe(
     )
 
 
+def _rogue_calendar_keep_mask(arr: np.ndarray) -> np.ndarray | None:
+    """Return a boolean row mask dropping isolated vendor bars printed on
+    market-closure dates when ``arr.shape[1] >= 10``, or ``None`` if all rows
+    should be kept unchanged."""
+    if arr.size == 0 or arr.shape[1] < 10:
+        return None
+    row_counts = np.isfinite(arr).sum(axis=1)
+    pos_counts = row_counts[row_counts > 0]
+    if pos_counts.size == 0:
+        return None
+    median_breadth = float(np.median(pos_counts))
+    min_breadth = max(2, int(math.ceil(0.05 * median_breadth)))
+    keep = row_counts >= min_breadth
+    if not bool(keep.any()) or bool(keep.all()):
+        return None
+    return keep
+
+
 def _drop_rogue_calendar_dates(panel: pd.DataFrame) -> pd.DataFrame:
     """Drop isolated vendor bars printed on market-closure dates (e.g. a single
     constituent printing on 2001-09-11) before internal-NaN checks truncate the
@@ -668,14 +686,8 @@ def _drop_rogue_calendar_dates(panel: pd.DataFrame) -> pd.DataFrame:
     """
     if panel.empty or panel.shape[1] < 10:
         return panel
-    row_counts = np.isfinite(panel.to_numpy(dtype=float)).sum(axis=1)
-    pos_counts = row_counts[row_counts > 0]
-    if pos_counts.size == 0:
-        return panel
-    median_breadth = float(np.median(pos_counts))
-    min_breadth = max(2, int(math.ceil(0.05 * median_breadth)))
-    keep = row_counts >= min_breadth
-    if not bool(keep.any()) or bool(keep.all()):
+    keep = _rogue_calendar_keep_mask(panel.to_numpy(dtype=float, copy=False))
+    if keep is None:
         return panel
     return panel.loc[keep]
 
@@ -727,8 +739,14 @@ def _load_delist_preserving_panel(
     if len(frames) < 2:
         return np.zeros((0, 0)), [], np.zeros((0,), dtype=int)
     panel = pd.DataFrame(frames).sort_index()
-    panel = _drop_rogue_calendar_dates(panel)
-    arr = panel.to_numpy(dtype=float)
+    cols = list(panel.columns)
+    arr = panel.to_numpy(dtype=float, copy=False)
+    # Release DataFrame + per-symbol Series immediately before optional filtering
+    # so peak RSS stays bounded to a single float64 matrix.
+    del panel, frames
+    keep = _rogue_calendar_keep_mask(arr)
+    if keep is not None:
+        arr = arr[keep]
     t_len, n_sym = arr.shape
     delist_idx = np.full(n_sym, t_len, dtype=int)
     for j in range(n_sym):
@@ -739,7 +757,7 @@ def _load_delist_preserving_panel(
             last_valid = int(finite[-1])
             if last_valid < t_len - 1:
                 delist_idx[j] = last_valid + 1
-    return arr, list(panel.columns), delist_idx
+    return arr, cols, delist_idx
 
 
 def _horizon_provenance(

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily schedule for SIFT nightly maintenance (04:15 UTC)
+
+[Timer]
+OnCalendar=*-*-* 04:15:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+Unit=sift-nightly.service
+
+[Install]
+WantedBy=timers.target

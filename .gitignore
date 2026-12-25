@@ -25,6 +25,7 @@ data/*.json
 # never commit API tokens
 *.env
 .env*
+!.env.prod.example
 
 # impeccable-ignore-start
 # Ephemeral output, runtime state, and per-dev overrides.

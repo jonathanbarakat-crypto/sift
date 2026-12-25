@@ -1,0 +1,37 @@
+# Version control, CI, editor, and agent metadata
+.git
+.github
+.agent
+**/.impeccable
+
+# Virtualenvs and caches
+.venv
+venv
+**/__pycache__
+*.py[cod]
+*.pyc
+.pytest_cache
+.ruff_cache
+sift.egg-info
+
+# Raw vendor data, runtime databases, and local trial artifacts (NEVER bake into image)
+data/warehouse
+data/warehouse/
+data/waitlist.csv
+data/*.json
+!data/*.py
+state/
+trials/
+docs/trials/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Environment files and secrets
+.env
+.env.*
+*.env
+
+# Tests are not shipped in the production runtime image
+tests/

@@ -1,0 +1,18 @@
+[Unit]
+Description=SIFT nightly maintenance, warehouse validation, backup, and webhook dispatch
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sift
+EnvironmentFile=/opt/sift/.env.prod
+ExecStart=/usr/bin/docker compose -f /opt/sift/docker-compose.prod.yml --profile ops run --rm sift-nightly
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sift-nightly
+
+[Install]
+WantedBy=multi-user.target
