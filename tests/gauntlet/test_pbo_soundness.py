@@ -52,7 +52,7 @@ def _reference_pbo(R, S=S_CSCV):
         return np.divide(mean, std, out=mean.copy(), where=(std > 1e-12))
 
     idx = list(range(S))
-    lams = []
+    weights = []
     for train in combinations(idx, K):
         train_set = set(train)
         test = [i for i in idx if i not in train_set]
@@ -60,9 +60,14 @@ def _reference_pbo(R, S=S_CSCV):
         oos = _sr(test)
         n_better = int(np.sum(oos > oos[winner]))
         n_tied = int(np.sum(oos == oos[winner]))
-        rank = n_better + 0.5 * (n_tied - 1)
-        lams.append(math.log((rank + 0.5) / (N - rank - 0.5)))
-    return float(np.mean(np.array(lams) >= 0.0))
+        two_rank_plus_1 = 2 * n_better + n_tied
+        if two_rank_plus_1 > N:
+            weights.append(1.0)
+        elif two_rank_plus_1 == N:
+            weights.append(0.5 if n_tied == 1 else 1.0)
+        else:
+            weights.append(0.0)
+    return float(np.mean(weights))
 
 
 def _dominant_matrix(T=256, N=3, seed=0):
@@ -142,8 +147,9 @@ def _tie_rich_matrix():
 
 
 def test_cscv_pbo_lambda_zero_boundary_counts_as_overfit():
-    """Documented boundary convention: lambda == 0 (IS winner at the exact OOS
-    median: rank=1 for N=3) counts as OVERFIT (>= 0)."""
+    """v4.5 §4.1 (ECON-07) boundary convention: untied odd-N exact OOS median
+    (lambda == 0 with n_tied == 1, e.g. rank=1 for N=3) receives symmetric 0.5
+    weight, while tied degenerate medians (n_tied > 1) fail closed at 1.0."""
     R = _tie_rich_matrix()
     b = 1
     blocks_3d = R[: S_CSCV * b].reshape(S_CSCV, b, 3)
@@ -162,6 +168,7 @@ def test_cscv_pbo_lambda_zero_boundary_counts_as_overfit():
 
     idx = list(range(S_CSCV))
     lams = []
+    weights = []
     for train in combinations(idx, K):
         train_set = set(train)
         test = [i for i in idx if i not in train_set]
@@ -171,12 +178,18 @@ def test_cscv_pbo_lambda_zero_boundary_counts_as_overfit():
         n_tied = int(np.sum(oos == oos[winner]))
         rank = n_better + 0.5 * (n_tied - 1)
         lams.append(math.log((rank + 0.5) / (3 - rank - 0.5)))
+        if 2 * n_better + n_tied > 3:
+            weights.append(1.0)
+        elif 2 * n_better + n_tied == 3:
+            weights.append(0.5 if n_tied == 1 else 1.0)
+        else:
+            weights.append(0.0)
     lams = np.array(lams)
     assert int(np.sum(np.isclose(lams, 0.0))) > 0
     pbo = stats.cscv_pbo(R, S=S_CSCV, seed=1)
-    assert pbo == pytest.approx(float(np.mean(lams >= 0.0)), abs=1e-12)
+    assert pbo == pytest.approx(float(np.mean(weights)), abs=1e-12)
     assert pbo == pytest.approx(_reference_pbo(R), abs=1e-12)
-    assert float(np.mean(lams >= 0.0)) != float(np.mean(lams > 0.0))
+    assert float(np.mean(lams > 0.0)) < pbo < float(np.mean(lams >= 0.0))
 
 
 def test_cscv_pbo_odd_n_symmetry_all_flat_and_non_finite():

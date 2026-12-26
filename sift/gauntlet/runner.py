@@ -364,10 +364,13 @@ class GauntletRunner:
         S: int,
         seed: int,
         scope_id: str | None = None,
+        half_spreads: str | tuple = "placeholder",
+        dollar_volumes: np.ndarray | None = None,
+        continuous: bool = False,
         warmup_bars: int = 0,
     ) -> tuple[float | None, int, str]:
         """Compute CSCV PBO over the pre-registered pairs grid on a delist-safe
-        price window (in-horizon for v4.4 S4 and full-depth for S5). Trims
+        price window (in-horizon for v4.4/v4.5 S4 and full-depth for S5). Trims
         leading `max(warmup_bars, max_formation)` rows before CSCV so Block 0
         has zero artificial warmup zeros. Returns `(pbo, n_configs, digest)`."""
         w = np.asarray(window, float)
@@ -385,6 +388,9 @@ class GauntletRunner:
                 step=int(v["step"]),
                 open_z=float(v["open_z"]),
                 close_z=float(v["close_z"]),
+                half_spreads=half_spreads,
+                dollar_volumes=dollar_volumes,
+                continuous=continuous,
             )["net"],
             T_use,
             S=S,
@@ -402,6 +408,7 @@ class GauntletRunner:
         seed: int,
         scope_id: str | None = None,
         half_spreads: str | float | np.ndarray = "roll",
+        dollar_volumes: np.ndarray | None = None,
         warmup_bars: int = 0,
     ) -> tuple[float | None, int, str]:
         """Compute CSCV PBO over the pre-registered lead-lag grid."""
@@ -423,6 +430,7 @@ class GauntletRunner:
                 open_z=float(v["open_z"]),
                 step=int(v["step"]),
                 half_spreads=half_spreads,
+                dollar_volumes=dollar_volumes,
             )["net"],
             T_use,
             S=S,
@@ -438,13 +446,15 @@ class GauntletRunner:
         p_perm: float | None = None,
         *,
         prices: np.ndarray | None = None,
+        dollar_volumes: np.ndarray | None = None,
         seed: int | None = None,
         use_hac: bool = False,
         hac_lag: int | None = None,
         family: str = "pairs",
         market_returns: np.ndarray | None = None,
         lag_bars: int = cfg.LEAD_LAG_DEFAULT_LAG,
-        half_spreads: str | float | np.ndarray = "roll",
+        half_spreads: str | tuple | float | np.ndarray = "roll",
+        continuous: bool = False,
         warmup_bars: int = 0,
     ) -> StageResult:
         """S4 cost-aware walk-forward — v4.2/v4.4: a SCORED stage, not a kill.
@@ -479,6 +489,8 @@ class GauntletRunner:
         sr_bar = sr_ann / np.sqrt(cfg.BARS_PER_YEAR)
         min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05)
         tau = cfg.tau_cal(scope_id)
+        years_s4 = max(T, 1) / float(cfg.BARS_PER_YEAR)
+        tau_sr_ann = float(tau / math.sqrt(years_s4))
         is_h = cfg.is_horizon_scope(scope_id)
         detail: dict = {
             "t_net": t_net,
@@ -491,6 +503,7 @@ class GauntletRunner:
             "skew": skew,
             "kurt": kurt,
             "tau_cal": tau,
+            "tau_sr_ann": tau_sr_ann,
         }
         if use_hac or is_h:
             detail["t_eff"] = t_eff
@@ -517,15 +530,24 @@ class GauntletRunner:
                     S=cscv_s,
                     seed=seed_use,
                     scope_id=scope_id,
-                    half_spreads=half_spreads,
+                    half_spreads=half_spreads,  # type: ignore[arg-type]
+                    dollar_volumes=dollar_volumes,
                     warmup_bars=warmup_bars,
                 )
             else:
+                hs_pairs = (
+                    half_spreads
+                    if isinstance(half_spreads, (str, tuple))
+                    else "roll"
+                )
                 pbo, n_cfg, digest = self._compute_variant_pbo(
                     prices,
                     S=cscv_s,
                     seed=seed_use,
                     scope_id=scope_id,
+                    half_spreads=hs_pairs,
+                    dollar_volumes=dollar_volumes,
+                    continuous=continuous,
                     warmup_bars=warmup_bars,
                 )
             cons = stats.subwindow_consistency(r, n_blocks=cfg.SUBWINDOW_BLOCKS)
@@ -545,7 +567,7 @@ class GauntletRunner:
         detail["s4_bar_met"] = bool(passed)
         self._last_s4_returns = r
         return StageResult("s4", "pass" if passed else "fail",
-                           statistic=sr_ann, threshold=tau,
+                           statistic=sr_ann, threshold=tau_sr_ann,
                            p_value=p_perm,
                            detail=detail)
 
@@ -557,6 +579,9 @@ class GauntletRunner:
         full_prices: np.ndarray,
         full_spread_returns: np.ndarray,
         statistic_fn,
+        full_dollar_volumes: np.ndarray | None = None,
+        half_spreads: str | tuple | None = None,
+        continuous: bool = False,
         delist_idx: np.ndarray | None = None,
         s2_B: int = cfg.S2_B,
         seed: int | None = None,
@@ -608,11 +633,37 @@ class GauntletRunner:
         v_start, v_end = s5stats.valid_window_slice(mask)
         T_use = max(v_end - v_start, 0)
         window = prices[v_start:v_end] if T_use >= 2 else prices[:0]
-        wf = stats.walk_forward_returns(window)
+        dv_win = (
+            None
+            if full_dollar_volumes is None
+            else (
+                np.asarray(full_dollar_volumes, float)[v_start:v_end]
+                if T_use >= 2
+                else np.asarray(full_dollar_volumes, float)[:0]
+            )
+        )
+        hs_s5: str | tuple
+        if half_spreads is not None:
+            hs_s5 = half_spreads
+        elif dv_win is not None:
+            hs_s5 = "adv_vol"
+        else:
+            hs_s5 = "placeholder"
+        wf = stats.walk_forward_returns(
+            window,
+            half_spreads=hs_s5,
+            dollar_volumes=dv_win,
+            continuous=continuous,
+        )
         net = wf["net"]
         net = net[np.isfinite(net)]
         pbo, pbo_n_configs, pbo_grid_digest = self._compute_variant_pbo(
-            window, S=cfg.S5_CSCV_S, seed=seed,
+            window,
+            S=cfg.S5_CSCV_S,
+            seed=seed,
+            half_spreads=hs_s5,
+            dollar_volumes=dv_win,
+            continuous=continuous,
         )
         # S3 at registry_depth with the stratum denominator from the ledger
         # (UNITS #1: sr_bar is per-bar; the ledger V is per-bar SR^2 —
@@ -680,7 +731,8 @@ class GauntletRunner:
         s2_B: int = cfg.S2_B,
         seed: int | None = None,
         scope_id: str = "registry_depth",
-        half_spreads: str | float | np.ndarray = "roll",
+        half_spreads: str | float | np.ndarray | None = None,
+        full_dollar_volumes: np.ndarray | None = None,
     ) -> StageResult:
         """S5 full-depth validation for `lead_lag` (docs/lead-lag-family-spec.md §3 S5):
 
@@ -705,6 +757,20 @@ class GauntletRunner:
                 if T_use >= 2
                 else np.asarray(full_market_returns, float)[:0]
             )
+        )
+        dv_win = (
+            None
+            if full_dollar_volumes is None
+            else (
+                np.asarray(full_dollar_volumes, float)[v_start:v_end]
+                if T_use >= 2
+                else np.asarray(full_dollar_volumes, float)[:0]
+            )
+        )
+        hs_ll_s5 = (
+            half_spreads
+            if half_spreads is not None
+            else ("adv_vol" if dv_win is not None else "roll")
         )
         # S2 at full depth on delist-safe contiguous valid window
         if T_use >= 2:
@@ -731,7 +797,8 @@ class GauntletRunner:
             formation=formation,
             open_z=open_z,
             step=step,
-            half_spreads=half_spreads,
+            half_spreads=hs_ll_s5,
+            dollar_volumes=dv_win,
         )
         net = wf["net_oos"]
         net = net[np.isfinite(net)]
@@ -745,7 +812,8 @@ class GauntletRunner:
             lag_bars=W,
             S=cfg.S5_CSCV_S,
             seed=seed,
-            half_spreads=half_spreads,
+            half_spreads=hs_ll_s5,
+            dollar_volumes=dv_win,
         )
 
         sr_ann = stats.sharpe_ratio(net) if net.size >= 2 else 0.0
@@ -863,6 +931,9 @@ class GauntletRunner:
         perm_series: np.ndarray | None = None,
         perm_statistic_fn=None,
         prices: np.ndarray | None = None,
+        dollar_volumes: np.ndarray | None = None,
+        half_spreads: str | tuple | None = None,
+        continuous: bool | None = None,
         scope_id: str = "horizon_5y_top1k",
         s2_B: int = cfg.S2_B,
         formation: int = 60,
@@ -871,6 +942,7 @@ class GauntletRunner:
         step: int = 120,
         warmup_bars: int = 0,
         full_prices: np.ndarray | None = None,
+        full_dollar_volumes: np.ndarray | None = None,
         full_spread_returns: np.ndarray | None = None,
         delist_idx: np.ndarray | None = None,
         holdout_baseline: dict | None = None,
@@ -930,25 +1002,45 @@ class GauntletRunner:
             return self._verdict(trial_id, results, killed_at="s2")
 
         # S4 first (its net returns feed S3's skew/kurt and stratum variance).
-        # v4.2/v4.4 §2: S4 is SCORED, not a kill — a fail here does NOT short-circuit.
+        # v4.2/v4.4/v4.5 §2: S4 is SCORED, not a kill — a fail here does NOT short-circuit.
         wb = max(0, int(warmup_bars))
+        is_h_pairs = cfg.is_horizon_scope(scope_id)
+        hs_pairs_use: str | tuple
+        if half_spreads is not None:
+            hs_pairs_use = half_spreads
+        elif dollar_volumes is not None:
+            hs_pairs_use = "adv_vol"
+        elif is_h_pairs:
+            hs_pairs_use = "roll"
+        else:
+            hs_pairs_use = "placeholder"
+        cont_pairs_use = bool(is_h_pairs) if continuous is None else bool(continuous)
         wf = stats.walk_forward_returns(
             prices,
             formation=int(formation),
             step=int(step),
             open_z=float(open_z),
             close_z=float(close_z),
+            half_spreads=hs_pairs_use,
+            dollar_volumes=dollar_volumes,
+            continuous=cont_pairs_use,
         )
         raw_net = wf["net"]
-        if cfg.is_horizon_scope(scope_id) or wb > 0:
+        if is_h_pairs or wb > 0:
             trim = max(int(formation), wb)
             net = raw_net[trim:] if raw_net.size > trim else raw_net[:0]
         else:
             net = raw_net
         s4 = self.run_s4(
             trial_id, net, scope_id, p_perm=s2.p_value,
-            prices=prices, seed=self.seed, warmup_bars=wb,
+            prices=prices, dollar_volumes=dollar_volumes,
+            seed=self.seed, half_spreads=hs_pairs_use,
+            continuous=cont_pairs_use, warmup_bars=wb,
         )
+        s4.detail["cost_model"] = (
+            hs_pairs_use if isinstance(hs_pairs_use, str) else "custom"
+        )
+        s4.detail["continuous_wf"] = cont_pairs_use
         _record_and_emit(s4)
         self.ledger.update_var_stat(scope_id, family=fam)  # refresh N and V from ledger
         s4_bar_met = v42.s4_passed(s4.detail, scope_id)
@@ -1019,6 +1111,9 @@ class GauntletRunner:
                 full_prices=full_prices,
                 full_spread_returns=full_spread_returns,
                 statistic_fn=perm_statistic_fn,
+                full_dollar_volumes=full_dollar_volumes,
+                half_spreads=half_spreads,
+                continuous=bool(continuous) if continuous is not None else False,
                 delist_idx=delist_idx,
                 s2_B=s2_B,
                 seed=self.seed,
@@ -1067,12 +1162,14 @@ class GauntletRunner:
         s2_B: int = cfg.S2_B,
         warmup_bars: int = 0,
         full_prices: np.ndarray | None = None,
+        full_dollar_volumes: np.ndarray | None = None,
         full_market_returns: np.ndarray | None = None,
         delist_idx: np.ndarray | None = None,
         gamma_true: float | None = None,
         holdout_baseline: dict | None = None,
         horizon_provenance: dict | None = None,
-        half_spreads: str | float | np.ndarray = "roll",
+        dollar_volumes: np.ndarray | None = None,
+        half_spreads: str | float | np.ndarray | None = None,
         on_stage=None,
     ) -> dict:
         """Execute S0 -> S1 -> S2 -> S4 -> S3 (and legacy S5 on non-horizon
@@ -1115,6 +1212,20 @@ class GauntletRunner:
                 if T_valid >= 2
                 else np.asarray(market_returns, float)[:0]
             )
+        )
+        dv_clean = (
+            None
+            if dollar_volumes is None
+            else (
+                np.asarray(dollar_volumes, float)[v_start:v_end]
+                if T_valid >= 2
+                else np.asarray(dollar_volumes, float)[:0]
+            )
+        )
+        hs_ll_use = (
+            half_spreads
+            if half_spreads is not None
+            else ("adv_vol" if dv_clean is not None else "roll")
         )
         if wb > 0:
             P_eval = P_clean[wb:] if P_clean.shape[0] > wb else P_clean[:0]
@@ -1243,7 +1354,8 @@ class GauntletRunner:
             formation=formation,
             open_z=open_z,
             step=step,
-            half_spreads=half_spreads,
+            half_spreads=hs_ll_use,
+            dollar_volumes=dv_clean,
         )
         trim_ll = max(int(wf["oos_start"]), wb)
         full_net = wf["net"]
@@ -1256,14 +1368,18 @@ class GauntletRunner:
             scope_id,
             p_perm=s2.p_value,
             prices=P_clean,
+            dollar_volumes=dv_clean,
             seed=self.seed,
             use_hac=True,
             hac_lag=hac_lag_s4,
             family="lead_lag",
             market_returns=rm_clean,
             lag_bars=W,
-            half_spreads=half_spreads,
+            half_spreads=hs_ll_use,
             warmup_bars=wb,
+        )
+        s4.detail["cost_model"] = (
+            hs_ll_use if isinstance(hs_ll_use, str) else "custom"
         )
         # Record unhedged diagnostic alongside market-neutralized primary score
         full_raw = wf["raw_net"]
@@ -1305,16 +1421,19 @@ class GauntletRunner:
         )
         s4_score = {k: s4.detail.get(k) for k in s4_score_keys if k in s4.detail}
 
-        # Owner Decision #5 (2026-11-26): Bronze anti-flood guard for lead_lag.
-        # Because S1 and S2 both test |t_HAC(gamma_hat)|, minting Bronze requires
-        # p_perm <= 0.01 at S2 AND net SR > 0 at S4; otherwise kill honestly
-        # (recorded in multiplicity ledger, zero cards minted).
+        # Owner Decision #5 (2026-11-26, amended in v4.5 §1.3): Bronze anti-flood
+        # guard for lead_lag. Because S1 and S2 both test |t_HAC(gamma_hat)|,
+        # minting Bronze requires p_perm <= 0.01 at S2, net SR > 0, AND
+        # t_net_robust >= 1.0 at S4; otherwise kill honestly (recorded in
+        # multiplicity ledger, zero cards minted).
         bronze_ok = (
             s2.p_value is not None
             and math.isfinite(float(s2.p_value))
             and float(s2.p_value) <= cfg.LEAD_LAG_BRONZE_P_MAX
             and math.isfinite(float(s4.detail["sr_ann"]))
             and float(s4.detail["sr_ann"]) > cfg.LEAD_LAG_BRONZE_SR_MIN
+            and math.isfinite(float(s4.detail["t_net_robust"]))
+            and float(s4.detail["t_net_robust"]) >= cfg.LEAD_LAG_BRONZE_T_ROBUST_MIN
         )
         if not bronze_ok:
             v_kill = self._verdict(trial_id, results, killed_at="bronze_floor_not_met")
@@ -1402,6 +1521,7 @@ class GauntletRunner:
                 seed=self.seed,
                 scope_id=s5_scope,
                 half_spreads=half_spreads,
+                full_dollar_volumes=full_dollar_volumes,
             )
             _record_and_emit(s5)
             self.ledger.update_var_stat(s5_scope, family="lead_lag")

@@ -27,8 +27,8 @@ Fix conventions (implemented in sift/gauntlet/stats.py):
   * cost is charged at the FILL bar t+1 — the first bar the changed
     position earns on (next-bar entry convention), matching
     strat[1:] = pos[:-1] * rs[1:];
-  * per-name data-driven half-spreads (Roll 2*sqrt(-cov(dp_t, dp_{t-1})),
-    floored) for the S4 path when the price panel is supplied; the 100 bps
+  * per-name data-driven half-spreads (Roll 1984 one-way sqrt(-cov(dp_t, dp_{t-1})),
+    floored; v4.5 §1.1 ECON-01) for the S4 price-only fallback path; the 100 bps
     placeholder stays as the conservative fallback, clearly flagged.
 
 Fixtures (TDD — written before the fix; they FAIL on main 8c1a1b0):
@@ -237,9 +237,9 @@ def test_zero_turnover_bars_cost_nothing():
 # ---------------------------------------------------------------------------
 
 def test_roll_half_spread_known_answer_and_floor():
-    """Roll (2000) estimator 2*sqrt(-cov(dp_t, dp_{t-1})) in bps: known-answer
-    on a seeded series, floored at the pre-registered floor, and NaN ->
-    conservative 100 bps placeholder fallback."""
+    """Roll (1984) one-way half-spread sqrt(-cov(dp_t, dp_{t-1})) in bps:
+    known-answer on a seeded series, floored at the pre-registered floor,
+    and NaN/flat -> conservative 100 bps placeholder fallback."""
     rng = np.random.Generator(np.random.PCG64(3))
     # AR(1)-ish price series with known autocorrelated innovations
     T = 500
@@ -259,7 +259,7 @@ def test_roll_matches_manual_formula():
     rng = np.random.Generator(np.random.PCG64(21))
     p = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.008, 400)))
     dp = np.diff(np.log(p))
-    manual = 2.0 * np.sqrt(max(-np.cov(dp[1:], dp[:-1])[0, 1], 0.0)) * 1e4
+    manual = np.sqrt(max(-np.cov(dp[1:], dp[:-1])[0, 1], 0.0)) * 1e4
     est = stats.estimate_half_spread_bps_roll(p, floor_bps=0.0)
     assert est["half_spread_bps"] == pytest.approx(manual, rel=1e-9)
 

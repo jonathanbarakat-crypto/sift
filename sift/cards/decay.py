@@ -370,20 +370,23 @@ def meets_tier_bar(
         return False
     if not (math.isfinite(float(ws.t_net_full)) and math.isfinite(float(ws.p_perm))):
         return False
+    t_val = float(ws.t_net_full)
+    if t_val <= 0.0:
+        return False
     t_win = ws.window_end_bar - ws.window_start_bar
     if tier == "platinum":
         return (
-            abs(ws.t_net_full) >= window_t_hurdle(PLATINUM_T_NET, t_win, scope_id=scope_id)
+            t_val >= window_t_hurdle(PLATINUM_T_NET, t_win, scope_id=scope_id)
             and ws.p_perm <= PLATINUM_P_PERM
         )
     if tier == "gold":
         return (
-            abs(ws.t_net_full) >= window_t_hurdle(SILVER_T_NET, t_win, scope_id=scope_id)
+            t_val >= window_t_hurdle(SILVER_T_NET, t_win, scope_id=scope_id)
             and ws.p_perm <= GOLD_P_PERM
         )
     if tier == "silver":
         return (
-            abs(ws.t_net_full) >= window_t_hurdle(SILVER_T_NET, t_win, scope_id=scope_id)
+            t_val >= window_t_hurdle(SILVER_T_NET, t_win, scope_id=scope_id)
             and ws.p_perm <= SILVER_P_PERM
         )
     return False

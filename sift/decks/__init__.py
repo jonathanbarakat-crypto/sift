@@ -214,16 +214,18 @@ def deck_rank_from_stats(dsr: float | None, t_net: float | None,
         return "F"
     if not min_trl_ok or float(pbo) > gcfg.S6_PBO_MAX:
         return "F"
+    t_val = float(t_net)
+    if t_val <= 0.0:
+        return "F"
     is_h = scope_id is not None and gcfg.is_horizon_scope(scope_id)
     t_s = gcfg.horizon_t_hurdle(4.0, scope_id) if is_h else 4.0
     t_a = gcfg.horizon_t_hurdle(3.5, scope_id) if is_h else 3.5
     t_b = gcfg.horizon_t_hurdle(3.0, scope_id) if is_h else 3.0
-    abs_t = abs(float(t_net))
-    if float(dsr) >= 0.99 and abs_t >= t_s and float(p_perm_corr) <= 0.01:
+    if float(dsr) >= 0.99 and t_val >= t_s and float(p_perm_corr) <= 0.01:
         return "S"
-    if float(dsr) >= 0.97 and abs_t >= t_a and float(p_perm_corr) <= 0.02:
+    if float(dsr) >= 0.97 and t_val >= t_a and float(p_perm_corr) <= 0.02:
         return "A"
-    if float(dsr) >= 0.95 and abs_t >= t_b and float(p_perm_corr) <= 0.05:
+    if float(dsr) >= 0.95 and t_val >= t_b and float(p_perm_corr) <= 0.05:
         return "B"
     return "C"
 

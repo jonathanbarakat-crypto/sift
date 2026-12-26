@@ -117,7 +117,7 @@ class CardLayer:
         # v4.2 deck layer (hermes-tasks #166): its own registry + service,
         # gated by decks_v4_2 (which also requires cards_v4_1).
         self.decks = DeckRegistry(secret=card_secret, con=self.con)
-        self.deck_service = DeckService(self.cards, self.decks)
+        self.deck_service = DeckService(self.cards, self.decks, ledger=ledger)
 
     @classmethod
     def open(

@@ -99,6 +99,8 @@ class PairsFamily:
         close_z: float = 0.5,
         cost_model: stats.CostModel | None = None,
         half_spreads: str | tuple = "placeholder",
+        dollar_volumes: np.ndarray | None = None,
+        continuous: bool = False,
     ) -> dict:
         return stats.walk_forward_returns(
             prices,
@@ -108,6 +110,8 @@ class PairsFamily:
             close_z=close_z,
             cost_model=cost_model,
             half_spreads=half_spreads,
+            dollar_volumes=dollar_volumes,
+            continuous=continuous,
         )
 
     def s5_variant_grid(self, **kwargs: Any) -> tuple[dict, ...]:
@@ -203,6 +207,7 @@ class LeadLagFamily:
         step: int = cfg.LEAD_LAG_STEP,
         cost_model: stats.CostModel | None = None,
         half_spreads: str | float | np.ndarray = "roll",
+        dollar_volumes: np.ndarray | None = None,
     ) -> dict:
         return ll.lead_lag_walk_forward(
             prices,
@@ -214,6 +219,7 @@ class LeadLagFamily:
             step=step,
             cost_model=cost_model,
             half_spreads=half_spreads,
+            dollar_volumes=dollar_volumes,
         )
 
     def s5_variant_grid(self, *, lag_bars: int = cfg.LEAD_LAG_DEFAULT_LAG) -> tuple[dict, ...]:

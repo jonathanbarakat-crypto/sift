@@ -705,6 +705,7 @@ def lead_lag_walk_forward(
     step: int = cfg.LEAD_LAG_STEP,
     cost_model: stats.CostModel | None = None,
     half_spreads: str | float | np.ndarray = "roll",
+    dollar_volumes: np.ndarray | None = None,
 ) -> dict:
     """Cost-aware walk-forward for `lead_lag` (spec §3 S4, Decision 2A):
 
@@ -749,6 +750,14 @@ def lead_lag_walk_forward(
     z_all = np.full(T, np.nan, dtype=float)
     hs_b_all = np.full(T, cost_model.half_spread_bps, dtype=float)
 
+    dv_follower: np.ndarray | None = None
+    if dollar_volumes is not None:
+        dv_arr = np.asarray(dollar_volumes, float)
+        if dv_arr.ndim == 2 and dv_arr.shape[1] >= 2:
+            dv_follower = dv_arr[:, 1]
+        elif dv_arr.ndim == 1:
+            dv_follower = dv_arr
+
     t = form
     hold_rem = 0
     while t < T:
@@ -781,7 +790,9 @@ def lead_lag_walk_forward(
         else:
             sign_g = 1.0 if gamma_hat > 0.0 else -1.0
 
-        if isinstance(half_spreads, str) and half_spreads == "roll":
+        if isinstance(half_spreads, str) and half_spreads == "adv_vol":
+            hs_b, _ = stats.adv_vol_half_spread_bps_window(P[:, 1], dv_follower, lo, hi)
+        elif isinstance(half_spreads, str) and half_spreads == "roll":
             hs_b, _ = stats.roll_half_spread_bps_window(P[:, 1], lo, hi)
         elif isinstance(half_spreads, str):
             hs_b = float(cost_model.half_spread_bps)

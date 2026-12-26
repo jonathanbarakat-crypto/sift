@@ -564,12 +564,15 @@ def run_pairs(warehouse_root: str, universe_path: str, ledger_path: str,
             if hb is not None:
                 holdout_baseline = hb
         _, hl_hat = stats.estimate_ar1(ps["spread"])
+        excess_s1 = stats.pairs_strategy_returns(
+            eval_pair, formation=formation, open_z=2.0, close_z=0.5
+        )["gross"][formation:]
         res = runner.run_gauntlet(
             trial.trial_id,
             fixture_x=eval_pair[:, 0], fixture_y=eval_pair[:, 1],
             beta_true=ps["beta_levels"], half_life_true=hl_hat if math.isfinite(hl_hat) else 1e9,
             fixture_spread=ps["spread"],
-            excess_returns=ps["spread_returns"][1:],
+            excess_returns=excess_s1,
             perm_series=ps["spread_returns"][1:],
             perm_statistic_fn=stats.mean_reversion_stat,
             prices=s4_pair,

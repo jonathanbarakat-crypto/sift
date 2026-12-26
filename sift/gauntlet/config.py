@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 
+ENGINE_VERSION = "v4.5"
 BARS_PER_YEAR = 252
 
 # Scope table (design doc §1 + v4.4 multi-horizon amendment §2):
@@ -166,6 +167,18 @@ COSTS = {
 # the conservative FALLBACK when a name has no usable data evidence.
 S4_HALF_SPREAD_BPS_FLOOR = 1.0
 
+# v4.5 §1.2 causal PIT dollar-volume + return-volatility half-spread (`adv_vol_v1`):
+#   hs_bps = clip(1.0 + 0.012 * sigma_bps * (50e6 / max(median_dv, 0.25e6))^0.40, 1.5, 100.0)
+# with automatic fallback to corrected 1x Roll half-spread when dollar_volume is absent.
+S4_ADV_VOL_BASE_BPS = 1.0
+S4_ADV_VOL_COEFF = 0.012
+S4_ADV_VOL_REF_USD = 50_000_000.0
+S4_ADV_VOL_MIN_ADV_USD = 250_000.0
+S4_ADV_VOL_EXPONENT = 0.40
+S4_ADV_VOL_FLOOR_BPS = 1.5
+S4_ADV_VOL_CAP_BPS = 100.0
+S4_ADV_VOL_MIN_OBS = 5
+
 # ---------------------------------------------------------------------------
 # S6 deck (portfolio) gauntlet — spec v4.2 §4 (hermes-tasks #166)
 # ---------------------------------------------------------------------------
@@ -231,6 +244,7 @@ LEAD_LAG_INDEX_HEDGE_BPS = 1.0      # S4 market-hedge leg half-spread floor (Dec
 LEAD_LAG_S0_GAMMA_TOL = 0.05        # S0 planted fixture tolerance |gamma_hat - gamma*|
 LEAD_LAG_BRONZE_P_MAX = 0.01        # Decision #5 Bronze anti-flood S2 p-value floor
 LEAD_LAG_BRONZE_SR_MIN = 0.0        # Decision #5 Bronze anti-flood S4 net SR floor
+LEAD_LAG_BRONZE_T_ROBUST_MIN = 1.0  # v4.5 §1.3 Decision #5 Bronze S4 t_net_robust floor
 
 # Pre-registered 9-point S5 CSCV variant grid for lead_lag (center L=1).
 # For registered lag_bars in {2, 5}, s5_variant_grid_lead_lag(lag_bars) centers

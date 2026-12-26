@@ -282,12 +282,15 @@ def tier_from_stats(dsr: float | None, t_net_full: float | None,
             return "bronze"
         tau_sg = gcfg.horizon_t_hurdle(gcfg.S4_T_NET_FULL, scope_id)
         tau_plat = gcfg.horizon_t_hurdle(4.0, scope_id)
-        if (abs(float(t_val)) >= tau_plat and float(p_perm) <= 0.01
+        t_f = float(t_val)
+        if t_f <= 0.0:
+            return "bronze"
+        if (t_f >= tau_plat and float(p_perm) <= 0.01
                 and bool(consistency_platinum_ok)):
             return "platinum"
-        if abs(float(t_val)) >= tau_sg and float(p_perm) <= 0.01:
+        if t_f >= tau_sg and float(p_perm) <= 0.01:
             return "gold"
-        if abs(float(t_val)) >= tau_sg and float(p_perm) <= 0.05:
+        if t_f >= tau_sg and float(p_perm) <= 0.05:
             return "silver"
         return "bronze"
 
@@ -295,12 +298,15 @@ def tier_from_stats(dsr: float | None, t_net_full: float | None,
         return "bronze"
     if not (math.isfinite(float(t_net_full)) and math.isfinite(float(p_perm))):
         return "bronze"
-    if (s4_pass and s5_pass and abs(t_net_full) >= 4.0
+    t_full_f = float(t_net_full)
+    if t_full_f <= 0.0:
+        return "bronze"
+    if (s4_pass and s5_pass and t_full_f >= 4.0
             and p_perm <= 0.01):
         return "platinum"
-    if s4_pass and p_perm <= 0.01 and abs(t_net_full) >= 3.0:
+    if s4_pass and p_perm <= 0.01 and t_full_f >= 3.0:
         return "gold"
-    if abs(t_net_full) >= 3.0 and p_perm <= 0.05:
+    if t_full_f >= 3.0 and p_perm <= 0.05:
         return "silver"
     return "bronze"
 
