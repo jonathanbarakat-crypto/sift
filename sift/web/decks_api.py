@@ -401,13 +401,17 @@ def compute_deck_s6_inputs(
         except MiningError as exc:
             raise DeckError("unable to reconstruct deck component input") from exc
 
+        pin_dv = getattr(pin, "dollar_volumes", None)
+        hs_deck = "adv_vol" if pin_dv is not None else "roll"
         if card.family == "pairs":
             wf = stats.walk_forward_returns(
                 pin.prices,
                 formation=pin.formation,
                 open_z=pin.open_z,
                 close_z=pin.close_z,
-                half_spreads="roll",
+                half_spreads=hs_deck,
+                dollar_volumes=pin_dv,
+                continuous=cfg.is_horizon_scope(effective_scope_id),
             )
             net = np.asarray(wf["net"], dtype=float)
         elif card.family == "lead_lag":
@@ -419,7 +423,8 @@ def compute_deck_s6_inputs(
                 formation=pin.formation,
                 open_z=pin.open_z,
                 step=pin.step,
-                half_spreads="roll",
+                half_spreads=hs_deck,
+                dollar_volumes=pin_dv,
             )
             net = np.asarray(wf["net"], dtype=float)
         else:

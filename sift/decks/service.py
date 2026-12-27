@@ -30,6 +30,7 @@ server); no tickers/direction/P&L in any artifact or log payload.
 
 from __future__ import annotations
 
+import math
 import time
 
 import numpy as np
@@ -55,9 +56,14 @@ def _require_flag(handle: str | None = None) -> None:
         )
 
 
-def ranked_membership(cards: list[Card], bucket: dict,
-                      sector_of: dict[str, str] | None = None) -> list[str]:
-    """Deterministic ranked-deck membership (v4.2 §4 + v4.4 §5.1-§5.2):
+def ranked_membership(
+    cards: list[Card],
+    bucket: dict,
+    sector_of: dict[str, str] | None = None,
+    *,
+    s4_sr_of: dict[str, float | None] | None = None,
+) -> list[str]:
+    """Deterministic ranked-deck membership (v4.2 §4 + v4.4 §5.1-§5.2 + v4.5 §3.2):
     top-K by card tier within the bucket, K = bucket size.
 
     Filters:
@@ -65,7 +71,11 @@ def ranked_membership(cards: list[Card], bucket: dict,
     - family mix (pairs / lead_lag);
     - optional sector split ("all" or exact GICS label);
     - horizon ("mixed" accepts any horizon; "5y"/"10y"/"15y"/"25y" accepts
-      only cards with matching `horizon_years`).
+      only cards with matching `horizon_years`);
+    - v4.5 §3.2 positive S4 OOS net Sharpe: when `s4_sr_of` records a card's
+      S4 walk-forward `sr_ann`, cards with non-positive `sr_ann <= 0` are
+      excluded so cost-negative Bronze cointegration records cannot contaminate
+      S6 Ranked Decks.
 
     No-duplicate-connection rule (v4.4 §5.1, ALWAYS enforced): at most one
     card per non-null `connection_key` may enter a deck. Among cards sharing
@@ -96,6 +106,12 @@ def ranked_membership(cards: list[Card], bucket: dict,
                 continue
         if req_years is not None and c.horizon_years != req_years:
             continue
+        if s4_sr_of is not None and c.card_id in s4_sr_of:
+            sr_val = s4_sr_of[c.card_id]
+            if sr_val is not None and (
+                not math.isfinite(float(sr_val)) or float(sr_val) <= 0.0
+            ):
+                continue
         eligible.append(c)
 
     def _rank_key(c: Card) -> tuple[int, int, str]:
@@ -136,17 +152,69 @@ def _effective_horizon_for_cards(member_cards: list[Card]) -> int | None:
 class DeckService:
     """Server-side deck layer: bucket registry + S6 gauntlet runs."""
 
-    def __init__(self, cards: CardRegistry, decks: DeckRegistry):
+    def __init__(
+        self,
+        cards: CardRegistry,
+        decks: DeckRegistry,
+        *,
+        ledger=None,
+    ):
         self.cards = cards
         self.decks = decks
+        self.ledger = ledger
 
     def close(self) -> None:
         pass  # registries are closed by their owners
+
+    def s4_sr_map(self, pool: list[Card]) -> dict[str, float | None]:
+        """Resolve recorded S4 walk-forward `sr_ann` by `card_id` from `self.ledger`.
+
+        Cards without a recorded non-pending S4 stage row (e.g. synthetic unit-test
+        cards minted directly via `CardRegistry.mint`) are omitted so they are not
+        spuriously dropped, while any real trial card with recorded `sr_ann <= 0`
+        is mapped and filtered out by `ranked_membership` (v4.5 §3.2).
+        """
+        if self.ledger is None or not pool:
+            return {}
+        trial_to_cards: dict[str, list[str]] = {}
+        for c in pool:
+            if c.trial_id:
+                trial_to_cards.setdefault(str(c.trial_id), []).append(c.card_id)
+        if not trial_to_cards:
+            return {}
+        out: dict[str, float | None] = {}
+        tids = list(trial_to_cards.keys())
+        chunk_size = 400
+        for start in range(0, len(tids), chunk_size):
+            chunk = tids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.ledger.con.execute(
+                f"SELECT trial_id, statistic, detail_json FROM stage_result "
+                f"WHERE stage='s4' AND status != 'pending' AND trial_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for r in rows:
+                sr_val: float | None = None
+                raw_det = r["detail_json"] if "detail_json" in r.keys() else None
+                if raw_det:
+                    try:
+                        det = json_loads(raw_det)
+                        if isinstance(det, dict) and det.get("sr_ann") is not None:
+                            sr_val = float(det["sr_ann"])
+                    except Exception:  # noqa: BLE001
+                        sr_val = None
+                if sr_val is None and r["statistic"] is not None:
+                    sr_val = float(r["statistic"])
+                if sr_val is not None:
+                    for cid in trial_to_cards.get(str(r["trial_id"]), ()):
+                        out[cid] = sr_val
+        return out
 
     # -- registration ---------------------------------------------------------
     def register_ranked(self, *, scope_id: str, bucket: dict, owner_handle: str,
                         data_vintage_hash: str,
                         sector_of: dict[str, str] | None = None,
+                        s4_sr_of: dict[str, float | None] | None = None,
                         pool: list[Card] | None = None,
                         now: float | None = None) -> Deck:
         """Register a ranked deck: deterministic top-K unique-connection
@@ -170,7 +238,11 @@ class DeckService:
                 and gcfg.is_horizon_scope(c.scope_id)
                 and (str(c.scope_id).startswith("synthetic_") == is_synth_deck)
             ]
-        members = ranked_membership(pool, bucket, sector_of=sector_of)
+        if s4_sr_of is None and self.ledger is not None:
+            s4_sr_of = self.s4_sr_map(pool)
+        members = ranked_membership(
+            pool, bucket, sector_of=sector_of, s4_sr_of=s4_sr_of
+        )
         by_id = {c.card_id: c for c in pool}
         member_cards = [by_id[cid] for cid in members if cid in by_id]
         eff_h = _effective_horizon_for_cards(member_cards)

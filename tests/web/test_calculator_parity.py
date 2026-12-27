@@ -12,6 +12,7 @@ import html
 import json
 import math
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from sift.gauntlet import stats
 ROOT = Path(__file__).resolve().parent.parent.parent
 WEB_DIR = ROOT / "web"
 CALC_JS = WEB_DIR / "dsr-calculator.js"
-NODE_BIN = Path("/usr/bin/node")
+NODE_BIN = Path(shutil.which("node") or "/usr/bin/node")
 
 REAL_TICKERS = (
     "AAPL",

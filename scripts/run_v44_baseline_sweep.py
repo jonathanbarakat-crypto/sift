@@ -54,7 +54,7 @@ from sift.registry import Ledger, config_hash_of  # noqa: E402
 from sift.web import mining  # noqa: E402
 from sift.web.telemetry import wilson_ci  # noqa: E402
 
-ENGINE_VERSION = "v4.4-baseline-sweep"
+ENGINE_VERSION = "v4.5-baseline-sweep"
 PAIRS_DEFAULTS = {"formation": 60, "open_z": 2.0, "close_z": 0.5}
 LEAD_LAG_DEFAULTS = {"lag_bars": 1, "hold_bars": 1, "formation": 120, "open_z": 1.5, "step": 120}
 MIN_MARKET_BREADTH = 10
@@ -92,6 +92,9 @@ _SAFE_ENUM_STRINGS = frozenset({
     "a3_avg_corr",
     "raw_fallback",
     "data_estimate",
+    "adv_vol",
+    "adv_vol_v1",
+    "roll",
     "conservative_bound",
     "floor",
     "all",
@@ -708,6 +711,7 @@ def _reconstruct_deck_inputs(
     *,
     effective_horizon_years: int,
     disc_prices: np.ndarray,
+    disc_dvs: np.ndarray | None,
     delist_idx: np.ndarray,
     full_rets_disc: np.ndarray,
     mkt_sum_disc: np.ndarray,
@@ -741,12 +745,19 @@ def _reconstruct_deck_inputs(
                 raise DeckError("insufficient valid history for deck component")
             wb = min(int(valid.shape[0] - t_eff), max_form)
             s4_pair = valid[-(t_eff + wb) :]
+            s4_dv = (
+                disc_dvs[ws:we, [ia, ib]][-(t_eff + wb) :]
+                if disc_dvs is not None
+                else None
+            )
             wf = stats.walk_forward_returns(
                 s4_pair,
                 formation=form,
                 open_z=open_z,
                 close_z=close_z,
-                half_spreads="roll",
+                half_spreads="adv_vol" if s4_dv is not None else "roll",
+                dollar_volumes=s4_dv,
+                continuous=True,
             )
             net = np.asarray(wf["net"], dtype=float)
             leg_keys = (si, sj)
@@ -772,6 +783,11 @@ def _reconstruct_deck_inputs(
                 raise DeckError("insufficient valid history for lead_lag deck component")
             wb = min(int(valid.shape[0] - t_eff), max_form)
             s4_pair = valid[-(t_eff + wb) :]
+            s4_dv = (
+                disc_dvs[ws:we, [li, fi]][-(t_eff + wb) :]
+                if disc_dvs is not None
+                else None
+            )
             s4_rm = full_rm[ws:we][-(t_eff + wb) :]
             wf = ll.lead_lag_walk_forward(
                 s4_pair,
@@ -781,7 +797,8 @@ def _reconstruct_deck_inputs(
                 formation=form,
                 open_z=open_z,
                 step=step,
-                half_spreads="roll",
+                half_spreads="adv_vol" if s4_dv is not None else "roll",
+                dollar_volumes=s4_dv,
             )
             net = np.asarray(wf["net"], dtype=float)
             leg_keys = (s_lead, s_foll)
@@ -822,6 +839,7 @@ def _evaluate_s6_decks(
     families: list[str],
     vintage: str,
     disc_prices: np.ndarray,
+    disc_dvs: np.ndarray | None,
     delist_idx: np.ndarray,
     full_rets_disc: np.ndarray,
     mkt_sum_disc: np.ndarray,
@@ -836,6 +854,7 @@ def _evaluate_s6_decks(
     if not pool:
         return []
     by_id = {c.card_id: c for c in pool}
+    s4_sr_of = layer.deck_service.s4_sr_map(pool)
     sym_idx = {s.upper(): i for i, s in enumerate(kept_syms)}
     h_buckets = list(horizons) + ["mixed"]
     # Deduplicate while preserving order
@@ -860,7 +879,7 @@ def _evaluate_s6_decks(
             for size in DECK_SIZES_SWEEP:
                 bucket = bucket_config(size=size, sector="all", family_mix=mix, horizon=hb)
                 try:
-                    members = ranked_membership(pool, bucket)
+                    members = ranked_membership(pool, bucket, s4_sr_of=s4_sr_of)
                 except DeckError:
                     continue
                 member_cards = [by_id[cid] for cid in members if cid in by_id]
@@ -879,6 +898,7 @@ def _evaluate_s6_decks(
                         members,
                         effective_horizon_years=eff_h,
                         disc_prices=disc_prices,
+                        disc_dvs=disc_dvs,
                         delist_idx=delist_idx,
                         full_rets_disc=full_rets_disc,
                         mkt_sum_disc=mkt_sum_disc,
@@ -1020,12 +1040,13 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
         f"loading PIT panel ONCE: {len(symbols)} symbols, asof={uni_asof}, "
         f"dup_pairs={len(dup_pairs)}, vintage={vintage[:12]}"
     )
-    prices, kept, delist_idx = mining._load_delist_preserving_panel(
+    prices, kept, delist_idx, dollar_volumes = mining._load_delist_preserving_panel(
         warehouse_root,
         symbols,
         exchange="US",
         asof=uni_asof,
         date_bounds=date_bounds,
+        return_dollar_volumes=True,
     )
     if prices.shape[1] < 2 or prices.shape[0] < 10:
         raise SystemExit("need at least 2 symbols with valid warehouse bars")
@@ -1043,10 +1064,12 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
             )
         holdout_start: int | None = prices.shape[0] - holdout_bars
         disc_prices = prices[:holdout_start]
+        disc_dvs = dollar_volumes[:holdout_start]
         holdout_prices: np.ndarray | None = prices[holdout_start:]
     else:
         holdout_start = None
         disc_prices = prices
+        disc_dvs = dollar_volumes
         holdout_prices = None
 
     _log(
@@ -1209,6 +1232,7 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
                     wb = min(int(valid_disc.shape[0] - req_bars), max_form)
                     eval_pair = valid_disc[-req_bars:]
                     s4_pair = valid_disc[-(req_bars + wb) :]
+                    s4_dv = disc_dvs[ws:we, [i, j]][-(req_bars + wb) :]
                     prov = _horizon_provenance(scope_id, valid_disc.shape[0])
 
                     trial, cached, reg_dt = _register_trial(ledger, family, scope_id, params, vintage)
@@ -1253,6 +1277,12 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
                     if family == "pairs":
                         ps = first_run.pair_series(eval_pair, 0, 1, PAIRS_DEFAULTS["formation"])
                         _, hl_hat = stats.estimate_ar1(ps["spread"])
+                        excess_s1 = stats.pairs_strategy_returns(
+                            eval_pair,
+                            formation=PAIRS_DEFAULTS["formation"],
+                            open_z=PAIRS_DEFAULTS["open_z"],
+                            close_z=PAIRS_DEFAULTS["close_z"],
+                        )["gross"][PAIRS_DEFAULTS["formation"] :]
                         res = runner.run_gauntlet(
                             trial.trial_id,
                             fixture_x=eval_pair[:, 0],
@@ -1260,10 +1290,11 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
                             beta_true=ps["beta_levels"],
                             half_life_true=hl_hat if math.isfinite(hl_hat) else 1e9,
                             fixture_spread=ps["spread"],
-                            excess_returns=ps["spread_returns"][1:],
+                            excess_returns=excess_s1,
                             perm_series=ps["spread_returns"][1:],
                             perm_statistic_fn=stats.mean_reversion_stat,
                             prices=s4_pair,
+                            dollar_volumes=s4_dv,
                             scope_id=scope_id,
                             s2_B=int(args.s2_B),
                             formation=PAIRS_DEFAULTS["formation"],
@@ -1281,6 +1312,7 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
                         res = runner.run_lead_lag_gauntlet(
                             trial.trial_id,
                             prices=s4_pair,
+                            dollar_volumes=s4_dv,
                             market_returns=s4_rm,
                             lag_bars=LEAD_LAG_DEFAULTS["lag_bars"],
                             hold_bars=LEAD_LAG_DEFAULTS["hold_bars"],
@@ -1292,7 +1324,6 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
                             warmup_bars=wb,
                             holdout_baseline=holdout_baseline,
                             horizon_provenance=prov,
-                            half_spreads="roll",
                         )
                     dt = time.perf_counter() - t0 + reg_dt
                     unique_t.append(dt)
@@ -1348,6 +1379,7 @@ def run_sweep(args: argparse.Namespace) -> dict[str, Any]:
             families=families,
             vintage=vintage,
             disc_prices=disc_prices,
+            disc_dvs=disc_dvs,
             delist_idx=delist_idx,
             full_rets_disc=full_rets_disc,
             mkt_sum_disc=mkt_sum_disc,

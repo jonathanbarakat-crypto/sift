@@ -66,7 +66,7 @@ from sift.registry import Ledger, config_hash_of
 from sift.web.compliance import ComplianceError, guard_api_payload
 from sift.web.telemetry import TelemetryStore
 
-ENGINE_VERSION = "gate1-beta-api-v4.4"
+ENGINE_VERSION = "gate1-beta-api-v4.5"
 ALLOWED_FAMILIES = ("pairs", "lead_lag")
 ALLOWED_SCOPES = cfg.HORIZON_SCOPES
 DEFAULT_SCOPE = "horizon_5y_top1k"
@@ -185,6 +185,8 @@ class _PairInput:
     prices: np.ndarray
     full_prices: np.ndarray | None
     full_spread_returns: np.ndarray | None
+    dollar_volumes: np.ndarray | None = None
+    full_dollar_volumes: np.ndarray | None = None
     delist_idx: np.ndarray | None = None
     holdout_baseline: dict[str, Any] | None = None
     horizon_provenance: dict[str, Any] | None = None
@@ -699,54 +701,104 @@ def _load_delist_preserving_panel(
     *,
     asof: str | None = None,
     date_bounds: dict[str, tuple[str, str]] | None = None,
-) -> tuple[np.ndarray, list[str], np.ndarray]:
-    """Load adjusted_close panel retaining delisted names (trailing NaNs kept).
+    return_dollar_volumes: bool = False,
+):
+    """Load adjusted_close panel (and optional USD dollar_volume panel) retaining
+    delisted names (trailing NaNs kept) in a low-RSS NumPy pass (OPS-01b).
 
-    Unlike `first_run.load_price_matrix`, this does NOT drop names with <50%
-    coverage: delisted stocks keep their pre-delist prices and trailing NaNs,
-    and `delist_idx[j]` records the first trailing-NaN bar index (or T if the
-    symbol stayed listed through the end of the panel). When `asof` is given,
-    bars with date > `asof` are truncated for point-in-time discipline. When
-    ``date_bounds`` carries per-segment ``(first_date, last_date)`` bounds for
-    internal-gap virtual segments, each segment is clipped to its bounds.
+    Reads only ``["date", "adjusted_close"]`` (plus ``"dollar_volume"`` when
+    ``return_dollar_volumes=True``) per symbol and scatters directly into
+    preallocated ``(T, N)`` float64 arrays via ``np.searchsorted`` without
+    materializing a 1,000-Series pandas DataFrame.
     """
-    frames: dict[str, pd.Series] = {}
+    req_cols = (
+        ["date", "adjusted_close", "dollar_volume"]
+        if return_dollar_volumes
+        else ["date", "adjusted_close"]
+    )
+    loaded: list[tuple[str, np.ndarray, np.ndarray, np.ndarray | None]] = []
     ex_suffix = f".{exchange.upper()}"
     asof_cut = str(asof)[:10] if asof else None
     bounds_map = {str(k).upper(): v for k, v in (date_bounds or {}).items()}
     for sym in symbols:
         raw_stem = sym[: -len(ex_suffix)] if sym.upper().endswith(ex_suffix) else sym
         base = _parquet_base_stem(raw_stem)
-        df = wh.read_parquet(wh.eod_parquet_path(warehouse_root, exchange, base))
+        df = wh.read_parquet(
+            wh.eod_parquet_path(warehouse_root, exchange, base),
+            columns=req_cols,
+        )
         if (df is None or df.empty) and base != sym:
             df = wh.read_parquet(
-                wh.eod_parquet_path(warehouse_root, exchange, _parquet_base_stem(sym))
+                wh.eod_parquet_path(warehouse_root, exchange, _parquet_base_stem(sym)),
+                columns=req_cols,
             )
-        if df is None or df.empty:
+        if df is None or df.empty or "date" not in df.columns or "adjusted_close" not in df.columns:
             continue
-        s = df.set_index("date")["adjusted_close"].astype(float)
-        s = s[~s.index.duplicated(keep="last")].sort_index()
-        idx_str = s.index.astype(str).str.slice(0, 10)
+        d_raw = df["date"].astype(str).str.slice(0, 10).to_numpy(dtype="U10")
+        p_raw = pd.to_numeric(df["adjusted_close"], errors="coerce").to_numpy(
+            dtype=np.float64, copy=True
+        )
+        dv_raw: np.ndarray | None = None
+        if return_dollar_volumes and "dollar_volume" in df.columns:
+            dv_raw = pd.to_numeric(df["dollar_volume"], errors="coerce").to_numpy(
+                dtype=np.float64, copy=True
+            )
+        del df
+        if d_raw.size == 0:
+            continue
+        # Deduplicate keeping the last occurrence per date and sort ascending.
+        d_uniq, rev_idx = np.unique(d_raw[::-1], return_index=True)
+        orig_idx = (d_raw.size - 1) - rev_idx
+        p_uniq = p_raw[orig_idx]
+        dv_uniq = dv_raw[orig_idx] if dv_raw is not None else None
+
+        keep_d = np.ones(d_uniq.size, dtype=bool)
         if asof_cut is not None:
-            s = s[idx_str <= asof_cut]
-            idx_str = s.index.astype(str).str.slice(0, 10)
+            keep_d &= d_uniq <= asof_cut
         seg_bounds = bounds_map.get(sym.upper()) or bounds_map.get(raw_stem.upper())
         if seg_bounds is not None:
             b_lo, b_hi = seg_bounds
-            s = s[(idx_str >= b_lo) & (idx_str <= b_hi)]
-        if s.notna().sum() >= 2:
-            frames[sym] = s
-    if len(frames) < 2:
+            keep_d &= (d_uniq >= b_lo) & (d_uniq <= b_hi)
+        if not np.all(keep_d):
+            d_uniq = d_uniq[keep_d]
+            p_uniq = p_uniq[keep_d]
+            if dv_uniq is not None:
+                dv_uniq = dv_uniq[keep_d]
+        if int(np.isfinite(p_uniq).sum()) >= 2:
+            loaded.append((sym, d_uniq, p_uniq, dv_uniq))
+
+    if len(loaded) < 2:
+        if return_dollar_volumes:
+            return (
+                np.zeros((0, 0)),
+                [],
+                np.zeros((0,), dtype=int),
+                np.zeros((0, 0)),
+            )
         return np.zeros((0, 0)), [], np.zeros((0,), dtype=int)
-    panel = pd.DataFrame(frames).sort_index()
-    cols = list(panel.columns)
-    arr = panel.to_numpy(dtype=float, copy=False)
-    # Release DataFrame + per-symbol Series immediately before optional filtering
-    # so peak RSS stays bounded to a single float64 matrix.
-    del panel, frames
+
+    all_dates = np.unique(np.concatenate([item[1] for item in loaded]))
+    n_dates = int(all_dates.size)
+    n_sym = len(loaded)
+    cols = [item[0] for item in loaded]
+    arr = np.full((n_dates, n_sym), np.nan, dtype=np.float64)
+    dv_mat = (
+        np.full((n_dates, n_sym), np.nan, dtype=np.float64)
+        if return_dollar_volumes
+        else None
+    )
+    for j, (_, d_col, p_col, dv_col) in enumerate(loaded):
+        pos = np.searchsorted(all_dates, d_col)
+        arr[pos, j] = p_col
+        if dv_mat is not None and dv_col is not None:
+            dv_mat[pos, j] = dv_col
+    del loaded, all_dates
+
     keep = _rogue_calendar_keep_mask(arr)
     if keep is not None:
         arr = arr[keep]
+        if dv_mat is not None:
+            dv_mat = dv_mat[keep]
     t_len, n_sym = arr.shape
     delist_idx = np.full(n_sym, t_len, dtype=int)
     for j in range(n_sym):
@@ -757,6 +809,9 @@ def _load_delist_preserving_panel(
             last_valid = int(finite[-1])
             if last_valid < t_len - 1:
                 delist_idx[j] = last_valid + 1
+    if return_dollar_volumes:
+        assert dv_mat is not None
+        return arr, cols, delist_idx, dv_mat
     return arr, cols, delist_idx
 
 
@@ -811,7 +866,7 @@ def _synth_cointegrated(
     xc, yc = x - x.mean(), y - y.mean()
     beta_true = float(np.dot(xc, yc) / np.dot(xc, xc))
     excess = stats.pairs_strategy_returns(
-        eval_prices, open_z=open_z, close_z=close_z
+        eval_prices, formation=formation, open_z=open_z, close_z=close_z
     )["gross"][formation:]
     hb = first_run._holdout_baseline(
         holdout_prices,
@@ -873,7 +928,7 @@ def _synth_noise(
     spread = ly - lx
     _, hl = stats.estimate_ar1(spread)
     excess = stats.pairs_strategy_returns(
-        prices_scope, open_z=open_z, close_z=close_z
+        prices_scope, formation=formation, open_z=open_z, close_z=close_z
     )["gross"][formation:]
     return _PairInput(
         params={
@@ -940,7 +995,7 @@ def _synth_regime(
     xc, yc = x - x.mean(), y - y.mean()
     beta_true = float(np.dot(xc, yc) / np.dot(xc, xc))
     excess = stats.pairs_strategy_returns(
-        eval_prices, open_z=open_z, close_z=close_z
+        eval_prices, formation=formation, open_z=open_z, close_z=close_z
     )["gross"][formation:]
     return _PairInput(
         params={
@@ -1118,6 +1173,7 @@ class PairCatalog:
 
         self._meta: dict[str, CandidateMeta] = {}
         self._wh_prices: np.ndarray | None = None
+        self._wh_dollar_volumes: np.ndarray | None = None
         self._wh_delist_idx: np.ndarray | None = None
         self._wh_symbols: list[str] = []
         self._wh_symbol_idx: dict[str, int] = {}
@@ -1355,16 +1411,18 @@ class PairCatalog:
             return False
         self._wh_all_symbols = resolved.all_symbols
         self._wh_duplicate_pairs = resolved.duplicate_pairs
-        prices, kept, delist_idx = _load_delist_preserving_panel(
+        prices, kept, delist_idx, dollar_volumes = _load_delist_preserving_panel(
             str(root),
             resolved.symbols,
             exchange="US",
             asof=resolved.asof,
             date_bounds=resolved.date_bounds,
+            return_dollar_volumes=True,
         )
         if prices.shape[1] < 2 or prices.shape[0] < cfg.BARS_PER_YEAR:
             return False
         self._wh_prices = prices
+        self._wh_dollar_volumes = dollar_volumes
         self._wh_delist_idx = delist_idx
         self._wh_symbols = kept
         self._wh_symbol_idx = {s.upper(): idx for idx, s in enumerate(kept)}
@@ -1977,6 +2035,7 @@ class PairCatalog:
         pair_delist: np.ndarray,
         full_rm: np.ndarray | None,
         *,
+        full_dv: np.ndarray | None = None,
         scope_id: str,
         required_bars: int,
         max_form: int,
@@ -1989,12 +2048,14 @@ class PairCatalog:
         if self._wh_holdout_start is not None and self._wh_holdout_start >= required_bars:
             disc_full = full_pair[: self._wh_holdout_start]
             disc_rm = full_rm[: self._wh_holdout_start] if full_rm is not None else None
+            disc_dv = full_dv[: self._wh_holdout_start] if full_dv is not None else None
             holdout_slice = full_pair[self._wh_holdout_start:]
             holdout_rm = full_rm[self._wh_holdout_start:] if full_rm is not None else None
             holdout_used = HOLDOUT_BARS
         else:
             disc_full = full_pair
             disc_rm = full_rm
+            disc_dv = full_dv
             holdout_slice = None
             holdout_rm = None
             holdout_used = 0
@@ -2012,6 +2073,11 @@ class PairCatalog:
         wb = min(int(valid_disc.shape[0] - required_bars), max(int(max_form), 0))
         eval_pair = valid_disc[-required_bars:]
         s4_pair = valid_disc[-(required_bars + wb):]
+        if disc_dv is not None:
+            valid_dv = disc_dv[w_start:w_end]
+            s4_dv = valid_dv[-(required_bars + wb):]
+        else:
+            s4_dv = None
         if disc_rm is not None:
             valid_rm = disc_rm[w_start:w_end]
             eval_rm = valid_rm[-required_bars:]
@@ -2028,12 +2094,14 @@ class PairCatalog:
         return {
             "disc_full": disc_full,
             "disc_rm": disc_rm,
+            "disc_dv": disc_dv,
             "disc_delist": disc_delist,
             "holdout_slice": holdout_slice,
             "holdout_rm": holdout_rm,
             "holdout_used": holdout_used,
             "eval_pair": eval_pair,
             "s4_pair": s4_pair,
+            "s4_dv": s4_dv,
             "eval_rm": eval_rm,
             "s4_rm": s4_rm,
             "warmup_bars": wb,
@@ -2055,6 +2123,11 @@ class PairCatalog:
         assert self._wh_delist_idx is not None
         si, sj = self._wh_symbols[i], self._wh_symbols[j]
         full_pair = self._wh_prices[:, [i, j]]
+        full_dv = (
+            self._wh_dollar_volumes[:, [i, j]]
+            if self._wh_dollar_volumes is not None
+            else None
+        )
         pair_delist = np.array([self._wh_delist_idx[i], self._wh_delist_idx[j]], dtype=int)
 
         required_bars = cfg.scope_T(scope_id)
@@ -2064,6 +2137,7 @@ class PairCatalog:
         )
         sl = self._slice_discovery_window(
             full_pair, pair_delist, None,
+            full_dv=full_dv,
             scope_id=scope_id, required_bars=required_bars, max_form=max_form,
         )
         holdout_baseline: dict[str, Any] | None = None
@@ -2087,7 +2161,7 @@ class PairCatalog:
         x, y = eval_pair[:, 0], eval_pair[:, 1]
         _, hl = stats.estimate_ar1(ps["spread"])
         excess = stats.pairs_strategy_returns(
-            eval_pair, open_z=open_z, close_z=close_z
+            eval_pair, formation=formation, open_z=open_z, close_z=close_z
         )["gross"][formation:]
 
         params: dict[str, Any] = {
@@ -2112,10 +2186,12 @@ class PairCatalog:
             half_life_true=hl,
             fixture_spread=ps["spread"],
             excess_returns=excess,
-            perm_series=ps["spread_returns"],
+            perm_series=ps["spread_returns"][1:],
             prices=s4_pair,
             full_prices=disc_full if has_full_depth else None,
             full_spread_returns=_spread_returns(disc_full) if has_full_depth else None,
+            dollar_volumes=sl["s4_dv"],
+            full_dollar_volumes=sl["disc_dv"] if has_full_depth else None,
             delist_idx=sl["disc_delist"] if has_full_depth else None,
             holdout_baseline=holdout_baseline,
             horizon_provenance=sl["provenance"],
@@ -2146,6 +2222,11 @@ class PairCatalog:
         W = int(lag_bars)
         s_lead, s_foll = self._wh_symbols[leader_idx], self._wh_symbols[follower_idx]
         full_pair = self._wh_prices[:, [leader_idx, follower_idx]]
+        full_dv = (
+            self._wh_dollar_volumes[:, [leader_idx, follower_idx]]
+            if self._wh_dollar_volumes is not None
+            else None
+        )
         full_rm = self._leave_two_out_market_returns(leader_idx, follower_idx)
         pair_delist = np.array(
             [self._wh_delist_idx[leader_idx], self._wh_delist_idx[follower_idx]],
@@ -2159,6 +2240,7 @@ class PairCatalog:
         )
         sl = self._slice_discovery_window(
             full_pair, pair_delist, full_rm,
+            full_dv=full_dv,
             scope_id=scope_id, required_bars=required_bars, max_form=max_form,
         )
         holdout_baseline: dict[str, Any] | None = None
@@ -2210,6 +2292,8 @@ class PairCatalog:
             prices=sl["s4_pair"],
             full_prices=disc_full if has_full_depth else None,
             full_spread_returns=None,
+            dollar_volumes=sl["s4_dv"],
+            full_dollar_volumes=sl["disc_dv"] if has_full_depth else None,
             delist_idx=sl["disc_delist"] if has_full_depth else None,
             holdout_baseline=holdout_baseline,
             horizon_provenance=sl["provenance"],
@@ -3439,6 +3523,7 @@ class MiningManager:
                 verdict_dict = runner.run_lead_lag_gauntlet(
                     trial_id,
                     prices=pair_in.prices,
+                    dollar_volumes=pair_in.dollar_volumes,
                     market_returns=pair_in.market_returns,
                     lag_bars=pair_in.lag_bars,
                     hold_bars=pair_in.hold_bars,
@@ -3449,6 +3534,7 @@ class MiningManager:
                     s2_B=self.s2_B,
                     warmup_bars=pair_in.warmup_bars,
                     full_prices=pair_in.full_prices,
+                    full_dollar_volumes=pair_in.full_dollar_volumes,
                     full_market_returns=pair_in.full_market_returns,
                     delist_idx=pair_in.delist_idx,
                     holdout_baseline=pair_in.holdout_baseline,
@@ -3467,6 +3553,7 @@ class MiningManager:
                     perm_series=pair_in.perm_series,
                     perm_statistic_fn=stats.mean_reversion_stat,
                     prices=pair_in.prices,
+                    dollar_volumes=pair_in.dollar_volumes,
                     scope_id=scope_id,
                     s2_B=self.s2_B,
                     formation=pair_in.formation,
@@ -3475,6 +3562,7 @@ class MiningManager:
                     step=pair_in.step,
                     warmup_bars=pair_in.warmup_bars,
                     full_prices=pair_in.full_prices,
+                    full_dollar_volumes=pair_in.full_dollar_volumes,
                     full_spread_returns=pair_in.full_spread_returns,
                     delist_idx=pair_in.delist_idx,
                     holdout_baseline=pair_in.holdout_baseline,

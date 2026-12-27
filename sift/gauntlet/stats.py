@@ -799,16 +799,16 @@ def apply_costs(strat_returns: np.ndarray, positions: np.ndarray,
 def estimate_half_spread_bps_roll(prices: np.ndarray,
                                   floor_bps: float = None,
                                   conservative_bps: float = None) -> dict:
-    """Data-driven per-name half-spread in bps — Roll (2000):
-    ``2 * sqrt(-cov(dp_t, dp_{t-1}))`` on log-price changes, expressed in bps.
+    """Data-driven per-name one-way half-spread in bps — Roll (1984):
+    ``sqrt(-cov(dp_t, dp_{t-1}))`` on log-price changes, expressed in bps
+    (note: 2 * sqrt(-cov) is the full round-trip spread; v4.5 §1.1 ECON-01).
 
-    Self-contained estimator for the S4 path when the warehouse supplies
-    prices (soundness #9 fix spec item 4); deliberately independent of the
-    S6/deck estimator. Floored at ``floor_bps`` (default
-    ``cfg.S4_HALF_SPREAD_BPS_FLOOR``) so costs are never assumed away; a name
-    with no usable evidence (too few points / zero dispersion / non-finite)
-    falls back to the ``conservative_bps`` placeholder (default the 100 bps
-    ``cfg.COSTS`` placeholder) — the flagged conservative fallback, never zero.
+    Self-contained estimator for the S4 path when price-only data is supplied
+    (soundness #9 fix spec item 4); deliberately independent of the S6/deck
+    estimator. Floored at ``floor_bps`` (default ``cfg.S4_HALF_SPREAD_BPS_FLOOR``)
+    so costs are never assumed away; a name with no usable evidence (too few
+    points / zero dispersion / non-finite) falls back to the ``conservative_bps``
+    placeholder (default the 100 bps ``cfg.COSTS`` placeholder) — never zero.
     Returns {"half_spread_bps", "source": "data_estimate"|"floor"|"conservative_bound"}.
     """
     p = np.asarray(prices, float)
@@ -821,13 +821,10 @@ def estimate_half_spread_bps_roll(prices: np.ndarray,
 def roll_half_spread_bps_window(prices_1d: np.ndarray, lo: int, hi: int,
                                 floor_bps: float = None,
                                 conservative_bps: float = None) -> tuple[float, str]:
-    """Roll half-spread (bps) over ``prices_1d[lo:hi]`` only — used per
-    formation window so estimates never read bars > decision bar (no
-    look-ahead). Returns (bps, source): "conservative_bound" when there is no
-    usable dispersion evidence (too few points / zero variance / non-finite),
-    "floor" when the window is usable but shows no measurable spread
-    (cov >= 0 -> estimate 0, floored), else "data_estimate" with the floored
-    Roll value."""
+    """True Roll (1984) one-way half-spread (bps) over ``prices_1d[lo:hi]`` only —
+    used per formation window so estimates never read bars >= decision bar (no
+    look-ahead). Under p_t = m_t + c_half * q_t, cov(dp_t, dp_{t-1}) = -c_half^2,
+    so c_half = sqrt(-cov) (v4.5 §1.1 ECON-01). Returns (bps, source)."""
     if floor_bps is None:
         floor_bps = cfg.S4_HALF_SPREAD_BPS_FLOOR
     if conservative_bps is None:
@@ -845,8 +842,115 @@ def roll_half_spread_bps_window(prices_1d: np.ndarray, lo: int, hi: int,
         return float(conservative_bps), "conservative_bound"
     if c >= 0:
         return float(floor_bps), "floor"
-    est = 2.0 * math.sqrt(-c) * 1e4
+    est = math.sqrt(-c) * 1e4
     return float(max(est, floor_bps)), "data_estimate"
+
+
+def adv_vol_half_spread_bps_window(
+    prices_1d: np.ndarray,
+    dollar_volumes_1d: np.ndarray | None,
+    lo: int,
+    hi: int,
+    *,
+    floor_bps: float | None = None,
+    cap_bps: float | None = None,
+    conservative_bps: float | None = None,
+) -> tuple[float, str]:
+    """Causal PIT dollar-volume + return-volatility half-spread (bps) over
+    ``[lo, hi)`` (v4.5 §1.2 ``adv_vol_v1``):
+
+        clip(1.0 + 0.012 * sigma_bps * (50e6 / max(median_dv, 0.25e6))^0.40, 1.5, 100.0)
+
+    Strictly uses bars in ``[lo, hi)`` (zero look-ahead). Falls back
+    automatically to corrected 1x ``roll_half_spread_bps_window`` when
+    ``dollar_volumes_1d`` is None or has fewer than 5 positive finite points.
+    """
+    if floor_bps is None:
+        floor_bps = cfg.S4_ADV_VOL_FLOOR_BPS
+    if cap_bps is None:
+        cap_bps = cfg.S4_ADV_VOL_CAP_BPS
+    if conservative_bps is None:
+        conservative_bps = cfg.COSTS["half_spread_bps"]
+    if dollar_volumes_1d is None:
+        bps, src = roll_half_spread_bps_window(
+            prices_1d,
+            lo,
+            hi,
+            floor_bps=cfg.S4_HALF_SPREAD_BPS_FLOOR,
+            conservative_bps=conservative_bps,
+        )
+        return float(min(bps, cap_bps)), src
+    dv = np.asarray(dollar_volumes_1d, float)[lo:hi]
+    dv_pos = dv[np.isfinite(dv) & (dv > 0.0)]
+    if dv_pos.size < cfg.S4_ADV_VOL_MIN_OBS:
+        bps, src = roll_half_spread_bps_window(
+            prices_1d,
+            lo,
+            hi,
+            floor_bps=cfg.S4_HALF_SPREAD_BPS_FLOOR,
+            conservative_bps=conservative_bps,
+        )
+        return float(min(bps, cap_bps)), src
+    p = np.asarray(prices_1d, float)[lo:hi]
+    p_fin = p[np.isfinite(p) & (p > 0.0)]
+    if p_fin.size < cfg.S4_ADV_VOL_MIN_OBS:
+        return float(conservative_bps), "conservative_bound"
+    dp = np.diff(np.log(p_fin))
+    dp = dp[np.isfinite(dp)]
+    if dp.size < cfg.S4_ADV_VOL_MIN_OBS - 1:
+        return float(conservative_bps), "conservative_bound"
+    sigma_bps = float(np.std(dp, ddof=1)) * 1e4
+    if not math.isfinite(sigma_bps) or sigma_bps <= 0.0:
+        return float(conservative_bps), "conservative_bound"
+    med_dv = float(np.median(dv_pos))
+    adv_ratio = cfg.S4_ADV_VOL_REF_USD / max(med_dv, cfg.S4_ADV_VOL_MIN_ADV_USD)
+    est = cfg.S4_ADV_VOL_BASE_BPS + (
+        cfg.S4_ADV_VOL_COEFF * sigma_bps * (adv_ratio ** cfg.S4_ADV_VOL_EXPONENT)
+    )
+    if not math.isfinite(est):
+        return float(conservative_bps), "conservative_bound"
+    return float(min(max(est, floor_bps), cap_bps)), "adv_vol_v1"
+
+
+def estimate_half_spread_bps_adv_vol(
+    prices: np.ndarray,
+    dollar_volumes: np.ndarray | None = None,
+    *,
+    floor_bps: float | None = None,
+    cap_bps: float | None = None,
+    conservative_bps: float | None = None,
+) -> dict:
+    """Full-series convenience wrapper around ``adv_vol_half_spread_bps_window``."""
+    p = np.asarray(prices, float)
+    bps, source = adv_vol_half_spread_bps_window(
+        p,
+        dollar_volumes,
+        0,
+        p.size,
+        floor_bps=floor_bps,
+        cap_bps=cap_bps,
+        conservative_bps=conservative_bps,
+    )
+    return {"half_spread_bps": bps, "source": source}
+
+
+def _resolve_pair_window_half_spreads(
+    prices: np.ndarray,
+    dollar_volumes: np.ndarray | None,
+    lo: int,
+    hi: int,
+    half_spreads: str,
+) -> tuple[float, float]:
+    if half_spreads == "adv_vol":
+        dv_arr = None if dollar_volumes is None else np.asarray(dollar_volumes, float)
+        dv_x = None if dv_arr is None else dv_arr[:, 0]
+        dv_y = None if dv_arr is None else dv_arr[:, 1]
+        ex, _ = adv_vol_half_spread_bps_window(prices[:, 0], dv_x, lo, hi)
+        ey, _ = adv_vol_half_spread_bps_window(prices[:, 1], dv_y, lo, hi)
+        return ex, ey
+    ex, _ = roll_half_spread_bps_window(prices[:, 0], lo, hi)
+    ey, _ = roll_half_spread_bps_window(prices[:, 1], lo, hi)
+    return ex, ey
 
 
 def pairs_strategy_returns(
@@ -856,6 +960,7 @@ def pairs_strategy_returns(
     close_z: float = 0.5,
     cost_model: CostModel | None = None,
     half_spreads: str | tuple = "placeholder",
+    dollar_volumes: np.ndarray | None = None,
 ) -> dict:
     """Pairs strategy on a two-column price matrix [x, y] (log-return hedge,
     z-scored spread, entry at next bar — no same-day fill, no look-ahead).
@@ -864,11 +969,11 @@ def pairs_strategy_returns(
     the z-score series. Mean-reversion convention: short the spread when z is
     high (pos = -1), long when z is low (pos = +1).
 
-    `half_spreads` (soundness #9): "placeholder" (default) charges the
-    cost model's per-leg placeholder half-spreads (the flagged 100 bps);
-    "roll" estimates per-name half-spreads from the data (Roll 2000) on each
-    formation window — used when real warehouse prices are supplied;
-    a (hs_x, hs_y) pair of scalars/arrays overrides explicitly.
+    `half_spreads`: "placeholder" (default) charges the cost model's per-leg
+    placeholder half-spreads (100 bps); "adv_vol" (v4.5 §1.2) estimates causal
+    PIT dollar-volume + volatility half-spreads per formation window (falling
+    back to 1x Roll when dollar_volumes is None); "roll" estimates 1x Roll
+    per formation window; a (hs_x, hs_y) pair overrides explicitly.
     """
     if cost_model is None:
         cost_model = CostModel()
@@ -905,17 +1010,14 @@ def pairs_strategy_returns(
             pos[t] = 0.0 if abs(z[t]) < close_z else pos[t - 1]
     strat = np.zeros(T)
     strat[1:] = pos[:-1] * rs[1:]         # bar t earns pos[t-1] * rs[t]
-    # soundness #9: two-leg cost with the lagged hedge, fill-bar timing and
-    # live slippage inside apply_costs. Per-leg half-spreads: "roll" estimates
-    # them per formation window from the data (bars <= t only, no look-ahead);
-    # "placeholder" (default) uses the model's flagged placeholder.
-    if isinstance(half_spreads, str) and half_spreads == "roll":
+    if isinstance(half_spreads, str) and half_spreads in ("roll", "adv_vol"):
         hs_x = np.full(T, cost_model.half_spread_bps)
         hs_y = np.full(T, cost_model.half_spread_bps)
         for t in range(formation, T):
             w = slice(max(0, t - formation), t)
-            ex, _ = roll_half_spread_bps_window(x, w.start, w.stop)
-            ey, _ = roll_half_spread_bps_window(y, w.start, w.stop)
+            ex, ey = _resolve_pair_window_half_spreads(
+                prices, dollar_volumes, w.start, w.stop, half_spreads
+            )
             hs_x[t] = ex
             hs_y[t] = ey
     elif isinstance(half_spreads, str):     # "placeholder"
@@ -928,6 +1030,7 @@ def pairs_strategy_returns(
     hs_x_arr = _as_rate_array(hs_x, T, cost_model.half_spread_bps)
     hs_y_arr = _as_rate_array(hs_y, T, cost_model.half_spread_bps)
     return {"gross": strat, "net": net, "positions": pos, "hedge": h, "z": z,
+            "spread_returns": rs,
             "half_spread_x_bps": hs_x_arr, "half_spread_y_bps": hs_y_arr}
 
 
@@ -939,88 +1042,191 @@ def walk_forward_returns(
     close_z: float = 0.5,
     cost_model: CostModel | None = None,
     half_spreads: str | tuple = "placeholder",
+    dollar_volumes: np.ndarray | None = None,
+    continuous: bool = False,
 ) -> dict:
     """S4 walk-forward: re-estimate the hedge on each rolling formation window
     and trade the following step block with parameters estimated at its start
-    (no look-ahead). Concatenates per-bar net returns of the OOS blocks; bars
-    before the first full formation window stay zero.
+    (no look-ahead).
 
-    `half_spreads` (soundness #9): "placeholder" (default) charges the cost
-    model's per-leg placeholder half-spreads (flagged 100 bps); "roll"
-    estimates per-name half-spreads from the data (Roll 2000) on each
-    formation window (bars <= block start — no look-ahead); a (hs_x, hs_y)
-    tuple overrides explicitly.
+    `half_spreads`: "placeholder" (default, 100 bps per leg), "adv_vol"
+    (v4.5 §1.2 causal PIT dollar-volume + volatility half-spread with 1x Roll
+    fallback), "roll" (1x Roll 1984), or an explicit (hs_x, hs_y) tuple.
 
-    Soundness #4 (hermes-tasks #181 cross-check): the block spread is ANCHORED
-    to the formation window's terminal level — spread = train_spread[-1] +
-    cumsum(rs) — so z = (spread - mu)/sd is continuous across block boundaries.
-    The pre-fix code used spread = cumsum(rs) restarting at 0 each block, which
-    mixed origins (block level vs training mean) and produced a spurious
-    (0 - mu)/sd z-jump at every block start. Parameters (h, mu, sd) are still
-    estimated strictly from bars <= block start; the anchor uses only the
-    training window's own terminal value, so no look-ahead is introduced.
-    Note: anchoring removes the DISCONTINUITY only — a trending
-    (non-cointegrated) pair can still show extreme z; stationarity protection
-    is S2's mean-reversion gate, not this function."""
+    `continuous` (v4.5 §2 ECON-04): when True, position state carries
+    continuously across `step` refit boundaries (preserving the `t-1 -> t`
+    boundary return and charging exit/hedge-drift turnover honestly instead
+    of resetting `pos[0] = 0` at every block start). Legacy callers default
+    to `continuous=False` for exact historical regression parity."""
     if cost_model is None:
         cost_model = CostModel()
     prices = np.asarray(prices, float)
     T = prices.shape[0]
-    net = np.zeros(T)
-    t = formation
-    while t < T:
-        end = min(t + step, T)
-        w = slice(max(0, t - formation), t)
-        x, y = prices[w, 0], prices[w, 1]
-        rx = np.zeros(len(x))
-        rx[1:] = np.diff(np.log(x))
-        ry = np.zeros(len(y))
-        ry[1:] = np.diff(np.log(y))
-        vx = rx.var(ddof=1)
-        h = float(np.cov(rx, ry, ddof=1)[0, 1] / vx) if vx > 0 else 0.0
-        block = prices[t:end]
-        bx = np.zeros(len(block))
-        bx[1:] = np.diff(np.log(block[:, 0]))
-        by = np.zeros(len(block))
-        by[1:] = np.diff(np.log(block[:, 1]))
-        rs = by - h * bx
-        train_spread = np.cumsum(ry - h * rx)
-        mu = float(train_spread.mean()) if len(train_spread) else 0.0
-        sd = float(train_spread.std(ddof=1))
-        if not np.isfinite(sd) or sd <= 0:
-            sd = 1.0
-        # anchored origin: continue the training terminal level into the block
-        spread = float(train_spread[-1]) + np.cumsum(rs)
-        pos = np.zeros(len(block))
-        for k in range(1, len(block)):
-            z = (spread[k] - mu) / sd
-            if pos[k - 1] == 0:
-                if z > open_z:
-                    pos[k] = -1.0
-                elif z < -open_z:
-                    pos[k] = 1.0
+    if not continuous:
+        net = np.zeros(T)
+        t = formation
+        while t < T:
+            end = min(t + step, T)
+            w = slice(max(0, t - formation), t)
+            x, y = prices[w, 0], prices[w, 1]
+            rx = np.zeros(len(x))
+            rx[1:] = np.diff(np.log(x))
+            ry = np.zeros(len(y))
+            ry[1:] = np.diff(np.log(y))
+            vx = rx.var(ddof=1)
+            h = float(np.cov(rx, ry, ddof=1)[0, 1] / vx) if vx > 0 else 0.0
+            block = prices[t:end]
+            bx = np.zeros(len(block))
+            bx[1:] = np.diff(np.log(block[:, 0]))
+            by = np.zeros(len(block))
+            by[1:] = np.diff(np.log(block[:, 1]))
+            rs = by - h * bx
+            train_spread = np.cumsum(ry - h * rx)
+            mu = float(train_spread.mean()) if len(train_spread) else 0.0
+            sd = float(train_spread.std(ddof=1))
+            if not np.isfinite(sd) or sd <= 0:
+                sd = 1.0
+            spread = float(train_spread[-1]) + np.cumsum(rs)
+            pos = np.zeros(len(block))
+            for k in range(1, len(block)):
+                z = (spread[k] - mu) / sd
+                if pos[k - 1] == 0:
+                    if z > open_z:
+                        pos[k] = -1.0
+                    elif z < -open_z:
+                        pos[k] = 1.0
+                else:
+                    pos[k] = 0.0 if abs(z) < close_z else pos[k - 1]
+            gross = np.zeros(len(block))
+            gross[1:] = pos[:-1] * rs[1:]
+            if isinstance(half_spreads, str) and half_spreads in ("roll", "adv_vol"):
+                hs_x, hs_y = _resolve_pair_window_half_spreads(
+                    prices, dollar_volumes, w.start, w.stop, half_spreads
+                )
+            elif isinstance(half_spreads, str):
+                hs_x = hs_y = None
             else:
-                pos[k] = 0.0 if abs(z) < close_z else pos[k - 1]
-        gross = np.zeros(len(block))
-        gross[1:] = pos[:-1] * rs[1:]
-        # soundness #9: two-leg cost with the block's own hedge, fill-bar
-        # timing and live slippage inside apply_costs. Per-leg half-spreads:
-        # "roll" estimates them on the formation window (bars <= block start,
-        # no look-ahead; conservative placeholder fallback); "placeholder"
-        # (default) uses the model's flagged placeholder.
-        if isinstance(half_spreads, str) and half_spreads == "roll":
-            hs_x, _ = roll_half_spread_bps_window(prices[:, 0], w.start, w.stop)
-            hs_y, _ = roll_half_spread_bps_window(prices[:, 1], w.start, w.stop)
-        elif isinstance(half_spreads, str):
-            hs_x = hs_y = None
-        else:
-            hs_x, hs_y = half_spreads
-        hedge_block = np.full(len(block), h)
-        net_block = apply_costs(gross, pos, cost_model, hedge=hedge_block,
-                                half_spread_bps_x=hs_x, half_spread_bps_y=hs_y)
-        net[t:end] = net_block
+                hs_x, hs_y = half_spreads
+            hedge_block = np.full(len(block), h)
+            net_block = apply_costs(gross, pos, cost_model, hedge=hedge_block,
+                                    half_spread_bps_x=hs_x, half_spread_bps_y=hs_y)
+            net[t:end] = net_block
+            t = end
+        return {"net": net, "T": T}
+
+    # v4.5 §2 continuous cross-block walk-forward (zero look-ahead)
+    if T < 2 or formation >= T:
+        return {"net": np.zeros(T), "gross": np.zeros(T), "positions": np.zeros(T), "T": T}
+    rx_all = np.zeros(T, dtype=float)
+    ry_all = np.zeros(T, dtype=float)
+    rx_all[1:] = np.nan_to_num(np.diff(np.log(prices[:, 0])), nan=0.0)
+    ry_all[1:] = np.nan_to_num(np.diff(np.log(prices[:, 1])), nan=0.0)
+
+    pos_all = np.zeros(T, dtype=float)
+    hedge_all = np.zeros(T, dtype=float)
+    if isinstance(half_spreads, str) and half_spreads in ("roll", "adv_vol"):
+        hs_x_all: np.ndarray | float | None = np.full(T, cost_model.half_spread_bps, dtype=float)
+        hs_y_all: np.ndarray | float | None = np.full(T, cost_model.half_spread_bps, dtype=float)
+    elif isinstance(half_spreads, str):
+        hs_x_all = None
+        hs_y_all = None
+    else:
+        hs_x_all, hs_y_all = half_spreads
+
+    refit_bars: list[int] = []
+    t = int(formation)
+    while t < T:
+        refit_bars.append(t)
+        end = min(t + int(step), T)
+        w = slice(max(0, t - int(formation)), t)
+        x_w, y_w = prices[w, 0], prices[w, 1]
+        rx_w = np.zeros(len(x_w), dtype=float)
+        ry_w = np.zeros(len(y_w), dtype=float)
+        if len(x_w) >= 2:
+            rx_w[1:] = np.nan_to_num(np.diff(np.log(x_w)), nan=0.0)
+            ry_w[1:] = np.nan_to_num(np.diff(np.log(y_w)), nan=0.0)
+        vx = float(rx_w.var(ddof=1)) if len(rx_w) >= 2 else 0.0
+        h = float(np.cov(rx_w, ry_w, ddof=1)[0, 1] / vx) if vx > 0.0 else 0.0
+        train_spread = np.cumsum(ry_w - h * rx_w)
+        mu = float(train_spread.mean()) if len(train_spread) else 0.0
+        sd = float(train_spread.std(ddof=1)) if len(train_spread) >= 2 else 1.0
+        if not np.isfinite(sd) or sd <= 0.0:
+            sd = 1.0
+        rs_block = ry_all[t:end] - h * rx_all[t:end]
+        anchor = float(train_spread[-1]) if len(train_spread) else 0.0
+        spread_block = anchor + np.cumsum(rs_block)
+
+        if isinstance(half_spreads, str) and half_spreads in ("roll", "adv_vol"):
+            ex, ey = _resolve_pair_window_half_spreads(
+                prices, dollar_volumes, w.start, w.stop, half_spreads
+            )
+            assert isinstance(hs_x_all, np.ndarray) and isinstance(hs_y_all, np.ndarray)
+            hs_x_all[t:end] = ex
+            hs_y_all[t:end] = ey
+
+        hedge_all[t:end] = h
+        for idx_b, k in enumerate(range(t, end)):
+            z_k = (spread_block[idx_b] - mu) / sd
+            prev_p = pos_all[k - 1] if k > 0 else 0.0
+            if prev_p == 0.0:
+                if z_k > open_z:
+                    pos_all[k] = -1.0
+                elif z_k < -open_z:
+                    pos_all[k] = 1.0
+            else:
+                pos_all[k] = 0.0 if abs(z_k) < close_z else prev_p
         t = end
-    return {"net": net, "T": T}
+
+    # Bar k earns pos_all[k-1] on the two-leg spread (ry[k] - hedge_all[k-1]*rx[k])
+    gross_all = np.zeros(T, dtype=float)
+    gross_all[1:] = pos_all[:-1] * (ry_all[1:] - hedge_all[:-1] * rx_all[1:])
+    net_all = apply_costs(
+        gross_all,
+        pos_all,
+        cost_model,
+        hedge=hedge_all,
+        half_spread_bps_x=hs_x_all,
+        half_spread_bps_y=hs_y_all,
+    )
+    # Charge pure hedge-ratio drift on the x-leg when an open position is held
+    # unchanged across a refit boundary (t > formation, pos_all[t] == pos_all[t-1] != 0).
+    hs_x_rate = _as_rate_array(
+        hs_x_all,
+        T,
+        cost_model.half_spread_bps_x
+        if cost_model.half_spread_bps_x is not None
+        else cost_model.half_spread_bps,
+    )
+    for rb in refit_bars[1:]:
+        if pos_all[rb] != 0.0 and pos_all[rb] == pos_all[rb - 1]:
+            dh = abs(hedge_all[rb] - hedge_all[rb - 1]) * abs(pos_all[rb])
+            if dh > 0.0:
+                fill = min(rb + 1, T - 1)
+                net_all[fill] -= dh * hs_x_rate[rb] / 1e4
+    return {"net": net_all, "gross": gross_all, "positions": pos_all, "hedge": hedge_all, "T": T}
+
+
+_CSCV_COMBO_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _cscv_combo_indices(S: int) -> tuple[np.ndarray, np.ndarray]:
+    cached = _CSCV_COMBO_CACHE.get(S)
+    if cached is not None:
+        return cached
+    from itertools import combinations
+    K = S // 2
+    idx = list(range(S))
+    trains_list = list(combinations(idx, K))
+    if not trains_list or K < 1:
+        empty = np.empty((0, 0), dtype=np.intp)
+        return empty, empty
+    trains = np.asarray(trains_list, dtype=np.intp)
+    C = trains.shape[0]
+    mask = np.ones((C, S), dtype=bool)
+    mask[np.arange(C)[:, None], trains] = False
+    tests = np.broadcast_to(np.arange(S, dtype=np.intp), (C, S))[mask].reshape(C, S - K)
+    _CSCV_COMBO_CACHE[S] = (trains, tests)
+    return trains, tests
 
 
 def cscv_pbo(
@@ -1028,7 +1234,8 @@ def cscv_pbo(
     S: int = 16,
     seed: int = 0,
 ) -> float | None:
-    """Probability of Backtest Overfitting via CSCV (Bailey et al. 2016/17).
+    """Probability of Backtest Overfitting via CSCV (Bailey et al. 2016/17,
+    amended for odd-N untied median symmetry in v4.5 §4.1 ECON-07).
 
     `returns_matrix` is (T, N) strategy return series (one column per
     configuration). Split the T bars into S=2*K contiguous blocks; for each
@@ -1036,13 +1243,19 @@ def cscv_pbo(
     and OOS on the complementary K blocks using realized Sharpe ratio (mean /
     std, with flat-return fallback); use mid-rank tie handling and symmetric
     Bailey et al. (2016/17) logit ``log((rank + 0.5) / (N - rank - 0.5))``
-    for 0-based ``rank``. PBO = P(lambda >= 0).
+    for 0-based ``rank``.
 
-    Returns None when the CSCV design is undefined (N < 2, T < S, or non-finite
-    cells inside the S*b blocks): callers fail closed.
+    Overfit split weights (v4.5 §4.1):
+    * ``lambda > 0`` (strictly below OOS median): ``1.0``
+    * ``lambda == 0`` with ``n_tied == 1`` (untied odd-N exact OOS median): ``0.5``
+    * ``lambda == 0`` with ``n_tied > 1`` (tied degenerate median, e.g. flat 0s): ``1.0`` (fail-closed)
+    * ``lambda < 0`` (strictly above OOS median): ``0.0``
+
+    Returns None when the CSCV design is undefined (N < 2, T < S, S < 2, or
+    non-finite cells inside the S*b blocks): callers fail closed.
     """
     R = np.asarray(returns_matrix, float)
-    if R.ndim != 2:
+    if R.ndim != 2 or S < 2:
         return None
     T, N = R.shape
     if T < S or N < 2:
@@ -1051,40 +1264,45 @@ def cscv_pbo(
     R_use = R[: b * S]
     if not np.all(np.isfinite(R_use)):
         return None
+    trains, tests = _cscv_combo_indices(int(S))
+    C = trains.shape[0]
+    if C == 0:
+        return None
     blocks_3d = R_use.reshape(S, b, N)
     s1 = blocks_3d.sum(axis=1)                # (S, N) block sums
     s2 = (blocks_3d * blocks_3d).sum(axis=1)  # (S, N) block sum-of-squares
     K = S // 2
     M = K * b
 
-    def _subset_sharpe(indices: list[int] | tuple[int, ...]) -> np.ndarray:
-        sum1 = s1[list(indices)].sum(axis=0)
+    def _subset_sharpe_batch(idx_2d: np.ndarray) -> np.ndarray:
+        sum1 = s1[idx_2d].sum(axis=1)        # (C, N)
         mean = sum1 / M
         if M < 2:
             return mean
-        sum2 = s2[list(indices)].sum(axis=0)
+        sum2 = s2[idx_2d].sum(axis=1)        # (C, N)
         var = np.maximum((sum2 - (sum1 * sum1) / M) / (M - 1.0), 0.0)
         std = np.sqrt(var)
         return np.divide(mean, std, out=mean.copy(), where=(std > 1e-12))
 
-    idx = list(range(S))
-    from itertools import combinations
-    combos = []
-    for train in combinations(idx, K):
-        train_set = set(train)
-        test = [i for i in idx if i not in train_set]
-        is_sr = _subset_sharpe(train)
-        winner = int(np.argmax(is_sr))
-        oos_sr = _subset_sharpe(test)
-        oos_w = oos_sr[winner]
-        n_better = int(np.sum(oos_sr > oos_w))
-        n_tied = int(np.sum(oos_sr == oos_w))
-        rank = n_better + 0.5 * (n_tied - 1)
-        lam = math.log((rank + 0.5) / (N - rank - 0.5))
-        combos.append(lam)
-    if not combos:
-        return None
-    return float(np.mean(np.array(combos) >= 0.0))
+    is_sr = _subset_sharpe_batch(trains)
+    oos_sr = _subset_sharpe_batch(tests)
+    winners = np.argmax(is_sr, axis=1)
+    oos_w = oos_sr[np.arange(C), winners][:, None]
+    n_better = np.sum(oos_sr > oos_w, axis=1)
+    n_tied = np.sum(oos_sr == oos_w, axis=1)
+    # 2*rank + 1 == 2*n_better + n_tied compares mid-rank identically to N
+    # without floating-point log rounding around lambda == 0.
+    two_rank_plus_1 = 2 * n_better + n_tied
+    weights = np.where(
+        two_rank_plus_1 > N,
+        1.0,
+        np.where(
+            two_rank_plus_1 < N,
+            0.0,
+            np.where(n_tied == 1, 0.5, 1.0),
+        ),
+    )
+    return float(np.mean(weights))
 
 
 def subwindow_consistency(

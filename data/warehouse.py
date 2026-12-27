@@ -241,10 +241,20 @@ def write_parquet_atomic(df: pd.DataFrame, path: str) -> None:
     os.replace(tmp, path)
 
 
-def read_parquet(path: str) -> Optional[pd.DataFrame]:
+def read_parquet(
+    path: str,
+    columns: list[str] | tuple[str, ...] | None = None,
+) -> Optional[pd.DataFrame]:
     if not os.path.exists(path):
         return None
-    return pd.read_parquet(path)
+    if columns is None:
+        return pd.read_parquet(path)
+    try:
+        return pd.read_parquet(path, columns=list(columns))
+    except Exception:  # noqa: BLE001
+        df = pd.read_parquet(path)
+        keep = [c for c in columns if c in df.columns]
+        return df[keep] if keep else df
 
 
 def eod_parquet_path(root: str, exchange: str, symbol: str) -> str:

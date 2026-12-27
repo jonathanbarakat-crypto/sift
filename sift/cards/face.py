@@ -17,6 +17,7 @@ Behind `cards_v4_1`; flag off -> FaceError(flag_off).
 
 from __future__ import annotations
 
+import math
 import re
 import time
 
@@ -153,10 +154,23 @@ class CardFaceRenderer:
         from sift.cards import copy as card_copy
         trial_stages = {r["stage"]: dict(r) for r in self.ledger.stages(card.trial_id)}
         s5 = trial_stages.get("s5", {})
+        s4 = trial_stages.get("s4", {})
         s4_detail = self.ledger.stage_detail(card.trial_id, "s4")
         s3 = trial_stages.get("s3", {})
         s2 = trial_stages.get("s2", {})
         s0 = trial_stages.get("s0", {})
+        # v4.5 §5.3: suppress misleading s4_pbo (e.g. 0.00 on a rank-stable
+        # losing grid) whenever recorded S4 net Sharpe / t_net is non-positive.
+        s4_sr_raw = s4_detail.get("sr_ann")
+        if s4_sr_raw is None:
+            s4_sr_raw = s4.get("statistic")
+        s4_t_raw = s4_detail.get("t_net_robust", s4_detail.get("t_net"))
+        s4_positive = True
+        if s4_sr_raw is not None:
+            s4_positive = math.isfinite(float(s4_sr_raw)) and float(s4_sr_raw) > 0.0
+        elif s4_t_raw is not None:
+            s4_positive = math.isfinite(float(s4_t_raw)) and float(s4_t_raw) > 0.0
+        s4_pbo_face = s4_detail.get("pbo") if s4_positive else None
         # per-family specifics + gauntlet stats = SURVIVAL FACTS ONLY.
         # Read strictly from the ledger STAGE ROWS — never from params_json —
         # so no server-side symbol can reach the face by construction.
@@ -179,7 +193,7 @@ class CardFaceRenderer:
                 "s2_p_value": s2.get("p_value"),
                 "s3_dsr": s3.get("dsr"),
                 "s4_t_net": s4_detail.get("t_net"),
-                "s4_pbo": s4_detail.get("pbo"),
+                "s4_pbo": s4_pbo_face,
                 "subwindow_n_positive": s4_detail.get("subwindow_n_positive"),
                 "subwindow_n_blocks": s4_detail.get("subwindow_n_blocks"),
                 "s5_full_depth_t": s5.get("statistic"),

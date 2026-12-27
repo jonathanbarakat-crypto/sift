@@ -187,3 +187,23 @@ To tighten that upper bound below `0.002` requires `B >= 2,000` null draws per c
 2. **Real data catches bugs synthetic tests miss:** The `2001-09-11` stray bar silently collapsed `25Y` eligibility from `384` constituents to `1`. Keep `_drop_rogue_calendar_dates` plus a warehouse-breadth alert in Block 3 nightly operations.
 3. **Memory sizing:** Peak RSS reached `2.22 GB` during the 1,000-symbol × 6,766-date panel load. Size the Block 3 Hetzner host with comfortable headroom (`>= 4 GB` RAM) or replace the DataFrame row filter with an in-place numpy slice.
 4. **S6 threshold governance:** Under zero-mean component nulls, both `horizon_5y_top1k` and `horizon_25y_top1k` showed `0/200` joint false passes (`[0.0, 0.0188]`). No pre-registered threshold changes are warranted or permitted.
+
+## 7. Track 4B Carbon Follow-Up (`B = 2,000` Null Calibration & Forward-Only `v4.5` Amendment)
+
+Per §5.3 and `docs/GOVERNANCE.md` §4, a follow-up observation-only `B = 2,000` null-calibration pass (`62,000` total trials on the identical `2026-11-25` PIT Top-1,000 US common-stock vintage `d56a637048c5c9476fa1aaf12c8321b5aac5c81a32a4d3621b0eb7852d514ce0`, zero external API calls) was executed on `2026-12-26` prior to authoring the forward-only `v4.5` amendment (`docs/cards-decks-amendment-v4.5.md`; full audit resolutions in `docs/econometrics-audit-backlog.md`):
+
+1. **Experiment A at `B = 2,000` (`9` card configurations, `18,000` trials across `pairs` and `lead_lag` `5Y`/`25Y`, `lag_bars ∈ {1, 2, 5}`, `s2_B = 1,000`):**
+   - **`0 / 2,000` false `validated-green` passes** in every configuration (`Wilson 95% CI = [0.0000, 0.001917] < 0.002`, tightening the `B = 200` upper bound `0.018846` by **`9.83×`**).
+2. **Experiment B at `B = 2,000` (`22` S6 portfolio configurations, `44,000` trials, `K = 10`):**
+   - Uncovered that setting `spec_rand[0] = 0.0` directly on the $T$-bar evaluation window (§5.2) pins the finite-sample full-window sum $\sum_{t=0}^{T-1} R_{t,j} \equiv 0$, inducing deterministic `-1.0` IS/OOS CSCV sum correlation (`PBO = 1.0000`) and negative buy-and-hold bridge-reversal drift even at `0.0 bps` transaction cost.
+   - Re-running `B = 2,000` with unpinned population-zero-mean Whittle DC draws (`phase_randomize_returns(..., zero_mean=True, unpin_dc=True)`) and moving-block bootstrap across pre-registered costs, `0.0 bps` zero-cost stress, strategy-level dispersion proxies, exploratory `5Y tau = 3.0`, and correlated baskets ($\rho = 0.50, N_{\text{eff}} = 4.5$) restored well-calibrated marginals (`net_sr > 0 ≈ 49.9%–50.5%`, `pbo <= 0.50 ≈ 51.2%–55.0%`) while still recording **`0 / 2,000` joint S6 false passes** in all `22` configurations (`Wilson 95% CI = [0.0000, 0.001917]`).
+3. **Tightened worst-case FDR upper bounds at `B = 2,000` (`p_null_hi = 0.001917` vs `0.018846` at `B = 200`):**
+
+| Rare-effect prior `pi` | `B = 200` Power `0.50` | **`B = 2,000` Power `0.50`** | `B = 200` Power `0.80` | **`B = 2,000` Power `0.80`** |
+| --- | --- | --- | --- | --- |
+| `0.001` | `0.9741` | **`0.7930`** | `0.9592` | **`0.7054`** |
+| `0.005` | `0.8824` | **`0.4328`** | `0.8242` | **`0.3229`** |
+| `0.010` | `0.7887` | **`0.2751`** | `0.6999` | **`0.1918`** |
+| `0.050` | `0.4173` | **`0.0679`** | `0.3092` | **`0.0435`** |
+
+4. **Historical preservation & forward-only `v4.5` governance:** All `v4.4` sweep ledgers and numbers in §§1–6 remain frozen as historical provenance. Approved `v4.5` improvements (causal PIT `adv_vol_v1` half-spreads + `1×` Roll fallback across both families, Decision #5 `t_net_robust >= 1.0` Bronze floor, continuous `pairs` walk-forward, unified active-strategy `pairs` S1 screen, untied odd-$N$ CSCV `0.5` median weighting, S6 `t_net_robust`, Ranked Deck `sr_ann > 0` intake filter, and low-RSS NumPy panel loading) apply strictly to future runs under `engine_version = "v4.5"`.

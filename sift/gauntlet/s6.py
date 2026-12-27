@@ -459,6 +459,12 @@ def deck_gauntlet(
     T = int(r.size)
     sr_ann = stats.sharpe_ratio(r, bars_per_year=bars_per_year) if T >= 2 else 0.0
     t_net = stats.t_stat_sharpe(r) if T >= 2 else 0.0
+    robust = (
+        stats.sharpe_t_nonnormal_hac(r)
+        if T >= 2
+        else {"t_robust": 0.0, "nn_var_factor": 1.0, "hac_var_factor": 1.0, "lag": 0}
+    )
+    t_net_robust = float(robust["t_robust"])
     skew, kurt = stats.skew_kurt(r) if T >= 4 else (0.0, 3.0)
     sr_bar = sr_ann / math.sqrt(bars_per_year) if T >= 2 else 0.0
     min_trl = stats.min_trl(sr_bar, skew, kurt, alpha=0.05) if sr_bar > 0 else math.inf
@@ -493,7 +499,7 @@ def deck_gauntlet(
         "finite": finite_ok,
         "depth": (bool(T >= T_scope) if is_h_eval else True),
         "net_sr_pos": bool(sr_ann > cfg.S6_NET_SR_MIN),
-        "t_net": bool(abs(t_net) >= tau),
+        "t_net": (bool(t_net_robust >= tau) if is_h_eval else bool(abs(t_net) >= tau)),
         "min_trl": bool(min_trl <= (min(T, T_scope) if is_h_eval else T_scope)),
         "pbo": bool(pbo is not None and math.isfinite(float(pbo)) and pbo <= cfg.S6_PBO_MAX),
         "dsr_stratum": bool(d["dsr"] >= cfg.S3_DSR_MIN),
@@ -503,7 +509,9 @@ def deck_gauntlet(
     passed = all(checks.values())
     return {
         "pass": passed, "checks": checks,
-        "sr_ann": sr_ann, "t_net": t_net, "tau": tau,
+        "sr_ann": sr_ann, "t_net": t_net, "t_net_robust": t_net_robust, "tau": tau,
+        "nn_var_factor": float(robust["nn_var_factor"]),
+        "hac_var_factor": float(robust["hac_var_factor"]),
         "min_trl": min_trl, "T": T, "T_scope": T_scope,
         "pbo": pbo, "skew": skew, "kurt": kurt,
         "dsr": d["dsr"], "sr_star": d["sr_star"],

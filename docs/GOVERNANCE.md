@@ -31,7 +31,7 @@ family:
 | Spec family | Authoritative location | Current state |
 |---|---|---|
 | Product scope & vendor amendment | `jonathanbarakat-crypto/sift-research` (default branch `main`) | v4 merged on `main` (`docs/SIFT-Product-Scope-v4-Cards-Vault-Folded.md`, superseding v3; v3 §12 hard rules still bind); v4.3 EODHD sole-vendor amendment merged on `main` (`docs/SIFT-Data-Vendor-Amendment-v4.3.md`, pull/13); canonical cross-repo map at `docs/SPEC-INDEX.md` |
-| Engineering specs | `jonathanbarakat-crypto/sift` `docs/` (default branch `main`) | `docs/cards-decks-spec-v4.2.md` (pull/35; supersession header updated pull/63; Private Owner Spec §5.1 added pull/71); `docs/lead-lag-family-spec.md` (merged pull/72); `docs/cards-decks-amendment-v4.4.md` (merged pull/75); `docs/eodhd-data-hygiene.md` (merged pull/73, updated pull/74) |
+| Engineering specs | `jonathanbarakat-crypto/sift` `docs/` (default branch `main`) | `docs/cards-decks-spec-v4.2.md` (pull/35; supersession header updated pull/63; Private Owner Spec §5.1 added pull/71); `docs/lead-lag-family-spec.md` (merged pull/72; updated for v4.5); `docs/cards-decks-amendment-v4.4.md` (merged pull/75); `docs/cards-decks-amendment-v4.5.md` (Track 4B econometrics amendment: `adv_vol_v1` S4 costs, continuous `pairs` walk-forward, untied odd-$N$ CSCV median weighting, S6 `t_net_robust` & positive-SR Ranked Deck intake); `docs/eodhd-data-hygiene.md` (merged pull/73, updated pull/74) |
 
 Rule: within a family, the default branch of the owning repo is the only
 authoritative copy. Open PRs are drafts, not authority (see §1).

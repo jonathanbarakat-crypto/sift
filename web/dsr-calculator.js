@@ -411,8 +411,21 @@
       return out;
     }
 
+    var colTotals = new Array(N).fill(0.0);
+    for (var biSum = 0; biSum < sCount; biSum += 1) {
+      for (var cj = 0; cj < N; cj += 1) {
+        colTotals[cj] += s1[biSum][cj];
+      }
+    }
+    var maxColMean = -Infinity;
+    for (var cm = 0; cm < N; cm += 1) {
+      var cMean = colTotals[cm] / usedT;
+      if (cMean > maxColMean) maxColMean = cMean;
+    }
+    var hasPositiveCol = maxColMean > 0.0;
+
     var logits = [];
-    var overfitCount = 0;
+    var overfitCount = 0.0;
     var inTrain = new Uint8Array(sCount);
     var testIdx = new Array(K);
 
@@ -448,7 +461,12 @@
       var rank = nBetter + 0.5 * (nTied - 1);
       var lam = Math.log((rank + 0.5) / (N - rank - 0.5));
       logits.push(lam);
-      if (lam >= 0.0) overfitCount += 1;
+      var twoRankPlus1 = 2 * nBetter + nTied;
+      if (twoRankPlus1 > N) {
+        overfitCount += 1.0;
+      } else if (twoRankPlus1 === N) {
+        overfitCount += nTied === 1 ? 0.5 : 1.0;
+      }
     }
 
     var totalCombos = nChooseK(sCount, K);
@@ -494,6 +512,8 @@
       N: N,
       T: usedT,
       blockSize: b,
+      hasPositiveCol: hasPositiveCol,
+      maxColMean: maxColMean,
       logits: logits
     };
   }
@@ -872,11 +892,18 @@
         if (!res) {
           throw new Error("Undefined CSCV design: ensure even S >= 2, columns K >= 2, rows T >= S, and finite cells.");
         }
-        var pass = res.pbo <= 0.5;
+        var nonPositive = !res.hasPositiveCol;
+        var pass = !nonPositive && res.pbo <= 0.5;
         pboOut.textContent = (res.pbo * 100.0).toFixed(2) + "%";
-        pboOut.style.color = pass ? "var(--lime)" : "var(--danger)";
-        pboBadge.className = "pill " + (pass ? "ok" : "err");
-        pboBadge.textContent = pass ? "PASS <= 50.0%" : "ABOVE 50.0% CAP";
+        if (nonPositive) {
+          pboOut.style.color = "var(--warn)";
+          pboBadge.className = "pill warn";
+          pboBadge.textContent = "NON-POSITIVE SHARPE";
+        } else {
+          pboOut.style.color = pass ? "var(--lime)" : "var(--danger)";
+          pboBadge.className = "pill " + (pass ? "ok" : "err");
+          pboBadge.textContent = pass ? "PASS <= 50.0%" : "ABOVE 50.0% CAP";
+        }
         pboMeta.textContent =
           "PBO = " + res.pbo.toFixed(4) +
           " · " + res.combos.toLocaleString() + (res.exact ? " exact splits" : " seeded splits") +

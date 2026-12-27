@@ -1072,6 +1072,12 @@ def _execute_pair_trial(
     runner = GauntletRunner(ledger, seed=seed, panel_corr=panel_corr)
     ps = first_run.pair_series(eval_pair, 0, 1, formation)
     _, hl_hat = stats.estimate_ar1(ps["spread"])
+    excess_s1 = stats.pairs_strategy_returns(
+        eval_pair,
+        formation=formation,
+        open_z=PAIRS_DEFAULTS["open_z"],
+        close_z=PAIRS_DEFAULTS["close_z"],
+    )["gross"][formation:]
     res = runner.run_gauntlet(
         trial.trial_id,
         fixture_x=eval_pair[:, 0],
@@ -1079,7 +1085,7 @@ def _execute_pair_trial(
         beta_true=ps["beta_levels"],
         half_life_true=hl_hat if math.isfinite(hl_hat) else 1e9,
         fixture_spread=ps["spread"],
-        excess_returns=ps["spread_returns"][1:],
+        excess_returns=excess_s1,
         perm_series=ps["spread_returns"][1:],
         perm_statistic_fn=stats.mean_reversion_stat,
         prices=s4_pair,

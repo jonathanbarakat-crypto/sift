@@ -53,7 +53,7 @@ from sift.registry import Ledger  # noqa: E402
 from sift.web import mining  # noqa: E402
 from sift.web.telemetry import wilson_ci  # noqa: E402
 
-ENGINE_VERSION = "v4.4-null-calibration"
+ENGINE_VERSION = "v4.5-null-calibration"
 GOVERNANCE_NOTE = (
     "Observation only — pre-registered v4.4 thresholds unchanged per docs/GOVERNANCE.md §4."
 )
@@ -92,12 +92,18 @@ def phase_randomize_returns(
     rng: np.random.Generator,
     *,
     zero_mean: bool = False,
+    unpin_dc: bool = False,
 ) -> np.ndarray:
     """FFT phase randomization preserving exact power spectrum (autocorrelation
     and marginal variance) while destroying cross-series alignment.
 
-    When ``zero_mean=True``, sets the DC Fourier bin ``spec_rand[0] = 0.0`` to
-    remove historical drift while leaving all non-DC spectral power unchanged.
+    When ``zero_mean=True``:
+    * ``unpin_dc=False`` (default): sets ``spec_rand[0] = 0.0`` (exact finite-sample
+      zero mean).
+    * ``unpin_dc=True`` (v4.5 §6 ECON-02): draws the Whittle population-zero-mean
+      DC component ``F_0 ~ N(0, P_low)`` from the lowest interior frequencies so
+      full-window sums are not deterministically bridge-pinned to 0.0 across
+      CSCV IS/OOS splits.
     """
     r = np.asarray(returns_1d, dtype=float)
     if r.ndim != 1:
@@ -109,9 +115,14 @@ def phase_randomize_returns(
         raise ValueError("returns_1d contains non-finite values")
     spec = np.fft.rfft(r)
     spec_rand = spec.copy()
-    if zero_mean:
-        spec_rand[0] = 0.0
     n_interior = (n - 1) // 2
+    if zero_mean:
+        if unpin_dc and n_interior > 0:
+            m_low = min(5, n_interior)
+            p_low = float(np.mean(np.abs(spec[1 : 1 + m_low]) ** 2))
+            spec_rand[0] = float(rng.normal(0.0, math.sqrt(max(p_low, 0.0))))
+        else:
+            spec_rand[0] = 0.0
     if n_interior > 0:
         angles = rng.uniform(0.0, 2.0 * np.pi, size=n_interior)
         spec_rand[1 : 1 + n_interior] *= np.exp(1j * angles)
@@ -271,13 +282,14 @@ def _draw_null_returns(
     *,
     method: str = "phase_randomized",
     zero_mean: bool = False,
+    unpin_dc: bool = False,
 ) -> np.ndarray:
     src = base[-length:] if base.size >= length else np.resize(base, length)
     if method == "block_shuffle":
         if zero_mean:
             src = src - float(np.mean(src))
         return block_shuffle_returns(src, stats.block_length(length), rng)
-    return phase_randomize_returns(src, rng, zero_mean=zero_mean)
+    return phase_randomize_returns(src, rng, zero_mean=zero_mean, unpin_dc=unpin_dc)
 
 
 def _cleanup_db(db_path: Path) -> None:
@@ -360,6 +372,9 @@ def _run_card_null_config(
                 )
                 ps = first_run.pair_series(eval_pair, 0, 1, 60)
                 _, hl_hat = stats.estimate_ar1(ps["spread"])
+                excess_s1 = stats.pairs_strategy_returns(
+                    eval_pair, formation=60, open_z=2.0, close_z=0.5
+                )["gross"][60:]
                 res = runner.run_gauntlet(
                     trial.trial_id,
                     fixture_x=eval_pair[:, 0],
@@ -367,7 +382,7 @@ def _run_card_null_config(
                     beta_true=ps["beta_levels"],
                     half_life_true=hl_hat if math.isfinite(hl_hat) else 1e9,
                     fixture_spread=ps["spread"],
-                    excess_returns=ps["spread_returns"][1:],
+                    excess_returns=excess_s1,
                     perm_series=ps["spread_returns"][1:],
                     perm_statistic_fn=stats.mean_reversion_stat,
                     prices=s4_pair,
@@ -509,6 +524,7 @@ def _run_s6_null_config(
                 rng,
                 method="phase_randomized",
                 zero_mean=True,
+                unpin_dc=True,
             )
             for idx in chosen
         ]
@@ -542,7 +558,12 @@ def _run_s6_null_config(
             n_cards=int(K),
         )
         checks = dict(res["checks"])
-        t_bar_ok = abs(float(res["t_net"])) >= tau_eff
+        t_ref = (
+            float(res.get("t_net_robust", res["t_net"]))
+            if cfg.is_horizon_scope(scope_id)
+            else abs(float(res["t_net"]))
+        )
+        t_bar_ok = t_ref >= tau_eff
         checks["t_net"] = bool(t_bar_ok)
         joint_pass = all(checks.values())
 
