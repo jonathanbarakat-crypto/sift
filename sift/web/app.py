@@ -52,6 +52,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from sift import flags
@@ -68,6 +69,7 @@ from sift.registry import Ledger
 from sift.web.auth import (
     DUMMY_SCRYPT_HASH,
     EMAIL_RE,
+    MAX_PASSWORD_LEN,
     TOS_VERSION,
     AuthError,
     AuthStore,
@@ -499,6 +501,7 @@ def _extract_token(request: Request) -> str | None:
 
 
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+MAX_API_BODY_BYTES = 256 * 1024  # 256 KiB defense-in-depth cap for API JSON/form bodies
 _HTML_CSP = (
     "default-src 'self'; script-src 'self'; "
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
@@ -745,7 +748,8 @@ def create_app(
 
     @app.middleware("http")
     async def _security_and_csrf_middleware(request: Request, call_next):
-        if request.method.upper() in _UNSAFE_METHODS and request.url.path.startswith("/api/"):
+        method = request.method.upper()
+        if method in _UNSAFE_METHODS and request.url.path.startswith("/api/"):
             raw_origin = request.headers.get("origin")
             auth_hdr = (request.headers.get("authorization") or "").strip().lower()
             has_bearer = auth_hdr.startswith("bearer ") and len(auth_hdr) > 7
@@ -761,10 +765,54 @@ def create_app(
                         status_code=403,
                     )
                     return _apply_security_headers(request, refused)
+            # Enforce defense-in-depth request body size limit (handles both
+            # Content-Length and chunked transfer encoding).
+            if method in ("POST", "PUT", "PATCH"):
+                cl_hdr = request.headers.get("content-length")
+                if cl_hdr is not None:
+                    try:
+                        cl_val = int(cl_hdr)
+                    except ValueError:
+                        bad_cl = _json(
+                            {"ok": False, "error": "Invalid Content-Length header."},
+                            status_code=400,
+                        )
+                        return _apply_security_headers(request, bad_cl)
+                    if cl_val < 0 or cl_val > MAX_API_BODY_BYTES:
+                        too_big = _json(
+                            {"ok": False, "error": "Request body too large."},
+                            status_code=413,
+                        )
+                        return _apply_security_headers(request, too_big)
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_API_BODY_BYTES:
+                        too_big = _json(
+                            {"ok": False, "error": "Request body too large."},
+                            status_code=413,
+                        )
+                        return _apply_security_headers(request, too_big)
+                    chunks.append(chunk)
+                request._body = b"".join(chunks)
         response = await call_next(request)
         return _apply_security_headers(request, response)
 
     # Centralized compliance-guarded exception handlers (zero unguarded detail leaks).
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exc_handler(
+        _request: Request, _exc: RequestValidationError
+    ) -> JSONResponse:
+        # Never echo raw Pydantic/FastAPI `input` fields back to clients:
+        # untrusted query/path tokens could contain tickers, PII, or banned copy.
+        return _json(
+            {"ok": False, "error": "Invalid request parameters."},
+            status_code=422,
+        )
+
     @app.exception_handler(HTTPException)
     async def _http_exc_handler(_request: Request, exc: HTTPException) -> JSONResponse:
         msg = exc.detail if isinstance(exc.detail, str) else "Request failed."
@@ -957,12 +1005,16 @@ def create_app(
             return _json({"ok": False, "error": "Invalid JSON body."}, status_code=400)
 
         email = str(body.get("email", ""))
-        password = str(body.get("password", ""))
+        raw_pw = body.get("password", "")
+        password = raw_pw if isinstance(raw_pw, str) else ""
+        pw_oversized = len(password) > MAX_PASSWORD_LEN
         found = await runtime.afast(runtime.auth.lookup_for_login, email)
-        # Constant-time scrypt off the DB thread even when email does not exist.
-        stored_hash = found[1] if found is not None else DUMMY_SCRYPT_HASH
-        verified = await asyncio.to_thread(verify_password, password, stored_hash)
-        if found is None or not verified:
+        # Constant-time scrypt off the DB thread even when email does not exist
+        # or password exceeds MAX_PASSWORD_LEN (prevents both timing oracle and KDF DoS).
+        stored_hash = found[1] if (found is not None and not pw_oversized) else DUMMY_SCRYPT_HASH
+        check_pw = "oversized-password-rejected" if pw_oversized else password
+        verified = await asyncio.to_thread(verify_password, check_pw, stored_hash)
+        if found is None or pw_oversized or not verified:
             return _json({"ok": False, "error": "Invalid email or password."}, status_code=401)
 
         user = found[0]
@@ -991,14 +1043,20 @@ def create_app(
         token = _extract_token(request)
         await runtime.afast(runtime.auth.logout, token)
         resp = _json({"ok": True})
-        resp.delete_cookie(SESSION_COOKIE)
+        resp.delete_cookie(
+            SESSION_COOKIE,
+            httponly=True,
+            samesite="lax",
+            secure=_cookie_secure(request),
+        )
         return resp
 
     @app.post("/api/auth/delete-account")
     async def api_delete_account(request: Request) -> JSONResponse:
         """Fulfill the privacy-note deletion right: permanently erases `email`
-        and sessions from `auth.db` and removes saved connections, leaving only
-        anonymized opaque-ID telemetry in `telemetry.db`."""
+        and sessions from `auth.db`, removes saved connections, and revokes
+        all RSS tokens, webhooks (wiping URLs/secrets), and notification prefs,
+        leaving only anonymized opaque-ID telemetry in `telemetry.db`."""
         _require_json_content_type(request)
         user = await _require_user(request)
         try:
@@ -1011,13 +1069,22 @@ def create_app(
                 status_code=400,
             )
 
+        await runtime.aengine(
+            runtime.card_layer.events.revoke_all_for_owner, user.user_id
+        )
+
         def _do_delete():
             runtime.connections.delete_for_user(user.user_id)
             return runtime.auth.delete_account(user.user_id)
 
         deleted = await runtime.afast(_do_delete)
         resp = _json({"ok": True, "deleted": bool(deleted)})
-        resp.delete_cookie(SESSION_COOKIE)
+        resp.delete_cookie(
+            SESSION_COOKIE,
+            httponly=True,
+            samesite="lax",
+            secure=_cookie_secure(request),
+        )
         return resp
 
     @app.get("/api/auth/me")
@@ -1149,6 +1216,12 @@ def create_app(
                     )
 
         def _prepare():
+            # Re-check active run concurrency serialized on _engine_pool right
+            # before prepare_run inserts the new running row (closes TOCTOU race).
+            if runtime.fast_call(runtime.runs.active_run_count, user.user_id) >= 1:
+                raise MiningError(
+                    "A mining run is already active for this account.", 429
+                )
             raw_fam = body.get("family")
             raw_form = body.get("formation")
             raw_open_z = body.get("open_z")
@@ -1952,6 +2025,7 @@ def create_app(
             require_user=_require_user,
             json_responder=_json,
             require_json_ct=_require_json_content_type,
+            client_ip_fn=_client_ip,
         )
     )
 

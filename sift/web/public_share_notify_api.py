@@ -51,6 +51,8 @@ _INTERNAL_SUFFIXES = (".localhost", ".local", ".internal")
 _MAX_URL_LEN = 2048
 _MAX_SECRET_LEN = 256
 _MAX_RSS_ITEMS = 50
+_MAX_ACTIVE_RSS_TOKENS = 10
+_MAX_ACTIVE_WEBHOOKS = 10
 _ALLOWED_CHANNELS = frozenset({"email", "rss", "api"})
 
 
@@ -293,9 +295,19 @@ def build_public_share_notify_router(
     require_user: Callable,
     json_responder: Callable,
     require_json_ct: Callable,
+    client_ip_fn: Callable[[Request], str] | None = None,
 ) -> APIRouter:
     """Build the FastAPI router for Track 1B endpoints."""
     router = APIRouter()
+
+    def _get_client_ip(request: Request) -> str:
+        if client_ip_fn is not None:
+            return str(client_ip_fn(request))
+        return (
+            str(request.client.host)
+            if request.client and request.client.host
+            else "unknown"
+        )
 
     # =========================================================================
     # PNG Card Faces (Owner & Public) + Public Card Face JSON
@@ -306,6 +318,11 @@ def build_public_share_notify_router(
         card_id: str, request: Request, scale: int = 2
     ) -> Response:
         user = await require_user(request)
+        if not runtime.limiter.check("face_png_owner", user.user_id, limit=30, window_s=60.0):
+            return json_responder(
+                {"ok": False, "error": "Too many requests. Please try later."},
+                status_code=429,
+            )
         if scale not in (1, 2):
             return json_responder(
                 {"ok": False, "error": "scale must be 1 or 2."},
@@ -373,7 +390,16 @@ def build_public_share_notify_router(
         })
 
     @router.get("/api/public/cards/{card_id}/face.png")
-    async def api_public_card_face_png(card_id: str, scale: int = 2) -> Response:
+    async def api_public_card_face_png(
+        card_id: str, request: Request, scale: int = 2
+    ) -> Response:
+        if not runtime.limiter.check(
+            "face_png_public", _get_client_ip(request), limit=30, window_s=60.0
+        ):
+            return json_responder(
+                {"ok": False, "error": "Too many requests. Please try later."},
+                status_code=429,
+            )
         if scale not in (1, 2):
             return json_responder(
                 {"ok": False, "error": "scale must be 1 or 2."},
@@ -554,16 +580,19 @@ def build_public_share_notify_router(
         if not isinstance(body, dict):
             return json_responder({"ok": False, "error": "Invalid JSON body."}, status_code=400)
 
-        post_url = body.get("post_url")
-        if not isinstance(post_url, str) or not post_url.strip():
+        post_url_raw = body.get("post_url")
+        if not isinstance(post_url_raw, str) or not post_url_raw.strip():
             return json_responder(
                 {"ok": False, "error": "post_url is required."},
                 status_code=400,
             )
-        post_url = post_url.strip()
-        if len(post_url) > _MAX_URL_LEN:
+        try:
+            post_url = validate_webhook_url(
+                post_url_raw.strip(), allow_http=_allow_http_webhooks()
+            )
+        except ValueError:
             return json_responder(
-                {"ok": False, "error": "post_url is too long."},
+                {"ok": False, "error": "post_url must be a valid public address."},
                 status_code=400,
             )
 
@@ -578,7 +607,8 @@ def build_public_share_notify_router(
                 status_code=400,
             )
 
-        client_ip = request.client.host if request.client and request.client.host else None
+        ip_str = _get_client_ip(request)
+        client_ip = None if ip_str == "unknown" else ip_str
 
         def _count_completed_runs() -> int:
             row = runtime.runs.con.execute(
@@ -762,14 +792,34 @@ def build_public_share_notify_router(
     @router.post("/api/notifications/rss-tokens")
     async def api_issue_rss_token(request: Request) -> JSONResponse:
         user = await require_user(request)
+        if not runtime.limiter.check("rss_issue", user.user_id, limit=20, window_s=60.0):
+            return json_responder(
+                {"ok": False, "error": "Too many requests. Please try later."},
+                status_code=429,
+            )
 
         def _issue():
+            active = [
+                t
+                for t in runtime.card_layer.events.rss_tokens_for_owner(user.user_id)
+                if not t.revoked
+            ]
+            if len(active) >= _MAX_ACTIVE_RSS_TOKENS:
+                return None
             return runtime.card_layer.events.issue_rss_token(user.user_id)
 
         try:
             tok = await runtime.aengine(_issue)
         except NotifyError as exc:
             return _notify_error_response(exc, json_responder)
+        if tok is None:
+            return json_responder(
+                {
+                    "ok": False,
+                    "error": f"Active RSS token limit reached ({_MAX_ACTIVE_RSS_TOKENS} maximum).",
+                },
+                status_code=400,
+            )
 
         return json_responder(
             {
@@ -802,7 +852,14 @@ def build_public_share_notify_router(
         })
 
     @router.get("/api/feeds/rss/{token}")
-    async def api_rss_feed(token: str) -> Response:
+    async def api_rss_feed(token: str, request: Request) -> Response:
+        if not runtime.limiter.check(
+            "rss_feed", _get_client_ip(request), limit=60, window_s=60.0
+        ):
+            return json_responder(
+                {"ok": False, "error": "Too many requests. Please try later."},
+                status_code=429,
+            )
         def _fetch() -> tuple[str | None, list[dict[str, Any]]]:
             owner = runtime.card_layer.events.owner_for_rss_token(token)
             if owner is None:
@@ -858,6 +915,11 @@ def build_public_share_notify_router(
     async def api_register_webhook(request: Request) -> JSONResponse:
         require_json_ct(request)
         user = await require_user(request)
+        if not runtime.limiter.check("webhook_reg", user.user_id, limit=20, window_s=60.0):
+            return json_responder(
+                {"ok": False, "error": "Too many requests. Please try later."},
+                status_code=429,
+            )
         try:
             body = await request.json()
         except ValueError:
@@ -883,6 +945,8 @@ def build_public_share_notify_router(
             )
 
         def _register():
+            if len(runtime.card_layer.events.active_webhooks(user.user_id)) >= _MAX_ACTIVE_WEBHOOKS:
+                return None
             return runtime.card_layer.events.register_webhook(
                 user.user_id, safe_url, secret=secret
             )
@@ -891,6 +955,14 @@ def build_public_share_notify_router(
             hook = await runtime.aengine(_register)
         except NotifyError as exc:
             return _notify_error_response(exc, json_responder)
+        if hook is None:
+            return json_responder(
+                {
+                    "ok": False,
+                    "error": f"Active webhook limit reached ({_MAX_ACTIVE_WEBHOOKS} maximum).",
+                },
+                status_code=400,
+            )
 
         return json_responder(
             {

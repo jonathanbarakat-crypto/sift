@@ -141,6 +141,22 @@ def spec_hash_of(spec: dict) -> str:
     return hashlib.sha256(canonical_spec_json(spec).encode()).hexdigest()
 
 
+def _is_production_env() -> bool:
+    return os.environ.get("SIFT_ENV", "dev").strip().lower() in ("production", "prod")
+
+
+def _validate_production_secret(raw: bytes) -> bytes:
+    """Fail closed in production if the card HMAC secret is weak or a template placeholder."""
+    if _is_production_env():
+        text = raw.decode("utf-8", errors="ignore").strip().lower()
+        if len(raw) < 16 or "replace-with-" in text:
+            raise RuntimeError(
+                "weak or placeholder card HMAC secret in production: generate at least "
+                "32 random bytes (e.g. `openssl rand -hex 32`) for SIFT_CARD_HMAC_SECRET"
+            )
+    return raw
+
+
 def _default_secret(
     data_dir: Path | None = None,
     *,
@@ -149,13 +165,14 @@ def _default_secret(
     """Server-side HMAC secret. Env var first (deployment), else configured
     secret file / persistent ``data_dir/.card-hmac-secret`` (created atomically
     with 0o600 in non-production), else fail closed in production."""
-    env = os.environ.get(env_var)
+    env = (os.environ.get(env_var) or "").strip()
     if env:
-        return env.encode()
-    if env_var != "SIFT_CARD_HMAC_SECRET":
-        fallback_env = os.environ.get("SIFT_CARD_HMAC_SECRET")
-        if fallback_env:
-            return fallback_env.encode()
+        return _validate_production_secret(env.encode())
+    for fallback_name in ("SIFT_CARD_HMAC_SECRET", "SIFT_CARD_SECRET"):
+        if fallback_name != env_var:
+            fallback_env = (os.environ.get(fallback_name) or "").strip()
+            if fallback_env:
+                return _validate_production_secret(fallback_env.encode())
     env_file = os.environ.get("SIFT_CARD_HMAC_SECRET_FILE")
     if env_file:
         path: Path | None = Path(env_file)
@@ -166,8 +183,8 @@ def _default_secret(
     if path is not None and path.exists():
         raw = path.read_bytes().strip()
         if raw:
-            return raw
-    if os.environ.get("SIFT_ENV", "dev") == "production":
+            return _validate_production_secret(raw)
+    if _is_production_env():
         raise RuntimeError(
             "no card HMAC secret configured in production: set SIFT_CARD_HMAC_SECRET"
             " or SIFT_CARD_HMAC_SECRET_FILE — refusing to mint with an ephemeral secret"
