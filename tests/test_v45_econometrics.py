@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -33,7 +34,7 @@ from sift.web.mining import _load_delist_preserving_panel
 
 ROOT = Path(__file__).resolve().parent.parent
 CALC_JS = ROOT / "web" / "dsr-calculator.js"
-NODE_BIN = Path("/usr/bin/node")
+NODE_BIN = Path(shutil.which("node") or "/usr/bin/node")
 
 
 @pytest.fixture(autouse=True)
