@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
@@ -36,6 +37,7 @@ EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 TOS_VERSION = "beta-v1-day1"
 SESSION_TTL_S = 14 * 86400.0
 MIN_PASSWORD_LEN = 10
+MAX_PASSWORD_LEN = 1024
 MIN_INVITE_LEN = 12
 
 AUTH_SCHEMA_SQL = """
@@ -101,6 +103,8 @@ def _normalize_invite(code: str) -> str:
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
     """Compute scrypt password hash (pure CPU; safe to run off the DB thread)."""
+    if len(password) > MAX_PASSWORD_LEN:
+        raise AuthError(f"Password must be at most {MAX_PASSWORD_LEN} characters.", 400)
     if salt is None:
         salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
@@ -111,6 +115,8 @@ def hash_password(password: str, salt: bytes | None = None) -> str:
 
 def verify_password(password: str, stored: str) -> bool:
     """Verify password against stored scrypt hash in constant time."""
+    if len(password) > MAX_PASSWORD_LEN:
+        return False
     try:
         algo, salt_hex, dk_hex = stored.split("$", 2)
         if algo != "scrypt":
@@ -138,12 +144,21 @@ def _new_user_id() -> str:
 
 
 class RateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter per (bucket, key)."""
+    """Thread-safe in-memory sliding-window rate limiter per (bucket, key).
 
-    def __init__(self, *, enabled: bool = True):
+    Uses per-bucket LRU OrderedDicts so flooding one bucket (e.g. waitlist)
+    can never evict active lockout state in another bucket (e.g. login), and
+    expired entries are purged before evicting the oldest LRU entries (never
+    calling `.clear()` globally).
+    """
+
+    MAX_KEYS_PER_BUCKET = 4096
+
+    def __init__(self, *, enabled: bool = True, max_keys_per_bucket: int = 4096):
         self.enabled = bool(enabled)
+        self.max_keys_per_bucket = max(16, int(max_keys_per_bucket))
         self._lock = threading.Lock()
-        self._hits: dict[tuple[str, str], deque[float]] = {}
+        self._buckets: dict[str, OrderedDict[str, tuple[deque[float], float]]] = {}
 
     def check(
         self,
@@ -158,16 +173,35 @@ class RateLimiter:
         if not self.enabled:
             return True
         ts = time.monotonic() if now is None else float(now)
-        cutoff = ts - float(window_s)
-        k = (bucket, key)
+        win = float(window_s)
+        cutoff = ts - win
         with self._lock:
-            q = self._hits.get(k)
-            if q is None:
-                # Bound total tracked keys to avoid memory bloat under floods.
-                if len(self._hits) > 4096:
-                    self._hits.clear()
-                q = deque()
-                self._hits[k] = q
+            bmap = self._buckets.get(bucket)
+            if bmap is None:
+                bmap = OrderedDict()
+                self._buckets[bucket] = bmap
+            entry = bmap.get(key)
+            if entry is None:
+                if len(bmap) >= self.max_keys_per_bucket:
+                    # 1. Purge expired entries first.
+                    expired = [
+                        ek
+                        for ek, (eq, ewin) in bmap.items()
+                        if not eq or eq[-1] <= ts - ewin
+                    ]
+                    for ek in expired:
+                        bmap.pop(ek, None)
+                    # 2. If still at cap, evict oldest ~10% LRU entries only.
+                    if len(bmap) >= self.max_keys_per_bucket:
+                        evict_n = max(1, self.max_keys_per_bucket // 10)
+                        for _ in range(min(evict_n, len(bmap))):
+                            bmap.popitem(last=False)
+                q: deque[float] = deque()
+                bmap[key] = (q, win)
+            else:
+                q, _ = entry
+                bmap[key] = (q, win)
+                bmap.move_to_end(key)
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= int(limit):
@@ -184,6 +218,11 @@ class AuthStore:
         if str(self.db_path.parent) not in ("", "."):
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(str(self.db_path), timeout=10.0)
+        if str(self.db_path) != ":memory:" and self.db_path.is_file():
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode = WAL")
         self.con.execute("PRAGMA busy_timeout = 10000")
@@ -290,6 +329,10 @@ class AuthStore:
         if not isinstance(password, str) or len(password) < MIN_PASSWORD_LEN:
             raise AuthError(
                 f"Password must be at least {MIN_PASSWORD_LEN} characters.", 400
+            )
+        if len(password) > MAX_PASSWORD_LEN:
+            raise AuthError(
+                f"Password must be at most {MAX_PASSWORD_LEN} characters.", 400
             )
         norm_code = _normalize_invite(invite_code)
         if not norm_code:
@@ -518,6 +561,7 @@ class AuthStore:
 __all__ = [
     "DUMMY_SCRYPT_HASH",
     "EMAIL_RE",
+    "MAX_PASSWORD_LEN",
     "MIN_INVITE_LEN",
     "MIN_PASSWORD_LEN",
     "SESSION_TTL_S",

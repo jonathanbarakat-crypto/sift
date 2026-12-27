@@ -654,6 +654,45 @@ class SignalEventService:
         ).fetchone()
         return row["secret"]
 
+    def revoke_all_for_owner(
+        self, handle: str, *, now: float | None = None
+    ) -> dict[str, int]:
+        """Privacy/account-deletion cleanup: revoke every RSS token, deactivate
+        and wipe URLs/secrets on every webhook, disable notification opt-in
+        prefs, drop per-card channel prefs, and cancel queued deliveries for
+        `handle`. Always runs regardless of feature flags."""
+        ts = time.time() if now is None else float(now)
+        with db.transaction(self.con):
+            c_rss = self.con.execute(
+                "UPDATE rss_token SET revoked=1, revoked_at=?"
+                " WHERE owner=? AND revoked=0",
+                (ts, handle),
+            ).rowcount
+            c_wh = self.con.execute(
+                "UPDATE webhook SET active=0, revoked_at=?, secret='', url=''"
+                " WHERE owner=? AND (active=1 OR secret != '' OR url != '')",
+                (ts, handle),
+            ).rowcount
+            self.con.execute("DELETE FROM notify_channel WHERE owner=?", (handle,))
+        # Notifier may share self.con or hold its own DB connection; clean both cleanly.
+        with db.transaction(self.notifier.con):
+            c_pref = self.notifier.con.execute(
+                "UPDATE notify_pref SET enabled=0, updated_at=?"
+                " WHERE owner=? AND enabled=1",
+                (ts, handle),
+            ).rowcount
+            c_queued = self.notifier.con.execute(
+                "UPDATE notify_log SET state='cancelled', delivered_at=?"
+                " WHERE owner=? AND state='queued'",
+                (ts, handle),
+            ).rowcount
+        return {
+            "rss_tokens_revoked": int(max(c_rss, 0)),
+            "webhooks_revoked": int(max(c_wh, 0)),
+            "prefs_disabled": int(max(c_pref, 0)),
+            "queued_cancelled": int(max(c_queued, 0)),
+        }
+
     # -- event emission ------------------------------------------------------------
 
     def emit_hit(self, card_id: str, handle: str, *, statistic: float | None,

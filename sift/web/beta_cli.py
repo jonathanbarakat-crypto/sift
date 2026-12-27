@@ -209,11 +209,33 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "delete-user":
+        revoked: dict[str, int] = {}
+        ledger_db = data_dir / "ledger.db"
+        cards_dir = data_dir / "cards"
+        if ledger_db.is_file() or cards_dir.is_dir():
+            from sift.cards import _default_secret as _default_card_secret
+            from sift.cards.service import CardLayer
+            from sift.registry import Ledger
+
+            with Ledger(ledger_db) as ledger:
+                with CardLayer(
+                    ledger, cards_dir, card_secret=_default_card_secret(data_dir=data_dir)
+                ) as layer:
+                    revoked = layer.events.revoke_all_for_owner(args.user_id)
         with AuthStore(auth_db) as auth:
             deleted = auth.delete_account(args.user_id)
         with ConnectionStore(app_db) as conns:
             conns.delete_for_user(args.user_id)
-        print(json.dumps({"ok": True, "deleted": deleted, "user_id": args.user_id}))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "deleted": deleted,
+                    "user_id": args.user_id,
+                    "notifications_revoked": revoked,
+                }
+            )
+        )
         return 0
 
     return 1

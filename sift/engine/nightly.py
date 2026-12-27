@@ -125,6 +125,10 @@ def _backup_sqlite_dbs(
     ts_label = datetime.fromtimestamp(now, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
     dest_dir = backup_root / ts_label
     dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dest_dir, 0o700)
+    except OSError:
+        pass
 
     sources = _discover_sqlite_dbs(data_dir)
     sha256sums: dict[str, str] = {}
@@ -147,6 +151,10 @@ def _backup_sqlite_dbs(
             rows = dest_con.execute("PRAGMA integrity_check").fetchall()
             dest_con.close()
             dest_con = None
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
             if len(rows) != 1 or str(rows[0][0]).lower() != "ok":
                 integrity_verified = False
                 failed_count += 1
@@ -248,13 +256,17 @@ def _run_warehouse_check(
     }
 
 
-def _resolve_and_check_webhook_url(
+def _resolve_and_check_webhook_ips(
     url: str,
     *,
     allow_http: bool,
     addrinfo_fn: Callable[..., Any] | None = None,
-) -> str:
-    """Re-validate webhook URL and verify every DNS-resolved IP is public."""
+) -> tuple[str, list[str]]:
+    """Re-validate webhook URL and verify every DNS-resolved IP is public.
+
+    Returns ``(safe_url, validated_ips)`` so the caller can pin the TCP socket
+    directly to a validated IP and eliminate DNS-rebinding TOCTOU windows.
+    """
     safe_url = validate_webhook_url(url, allow_http=allow_http)
     parsed = urlparse(safe_url)
     host = parsed.hostname
@@ -265,12 +277,100 @@ def _resolve_and_check_webhook_url(
     infos = resolver(host, port, type=socket.SOCK_STREAM)
     if not infos:
         raise ValueError("webhook host resolution returned no addresses")
+    validated_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
         raw_ip = sockaddr[0]
         ip_obj = ipaddress.ip_address(raw_ip)
         _check_ip_allowed(ip_obj)
+        ip_str = str(ip_obj)
+        if ip_str not in validated_ips:
+            validated_ips.append(ip_str)
+    return safe_url, validated_ips
+
+
+def _resolve_and_check_webhook_url(
+    url: str,
+    *,
+    allow_http: bool,
+    addrinfo_fn: Callable[..., Any] | None = None,
+) -> str:
+    """Re-validate webhook URL and verify every DNS-resolved IP is public."""
+    safe_url, _ = _resolve_and_check_webhook_ips(
+        url, allow_http=allow_http, addrinfo_fn=addrinfo_fn
+    )
     return safe_url
+
+
+def _post_webhook_pinned(
+    url: str,
+    *,
+    pinned_ip: str,
+    data: bytes,
+    headers: dict[str, str],
+    timeout: float,
+):
+    """POST to `url` with TCP pinned strictly to `pinned_ip` (zero second DNS
+    lookup, preventing DNS rebinding TOCTOU) while preserving TLS SNI, X.509
+    hostname verification, and HTTP `Host` header, and disabling env proxies."""
+    import requests
+    import urllib3.connection
+    import urllib3.connectionpool
+    import urllib3.exceptions
+    import urllib3.poolmanager
+    import urllib3.util.connection
+    from requests.adapters import HTTPAdapter
+
+    def _pinned_new_conn(conn_self: Any) -> socket.socket:
+        try:
+            sock = urllib3.util.connection.create_connection(
+                (pinned_ip, conn_self.port),
+                conn_self.timeout,
+                source_address=conn_self.source_address,
+                socket_options=conn_self.socket_options,
+            )
+        except OSError as exc:
+            raise urllib3.exceptions.NewConnectionError(
+                conn_self, f"Failed to establish pinned connection to {conn_self.host}: {exc}"
+            ) from exc
+        sys.audit("http.client.connect", conn_self, pinned_ip, conn_self.port)
+        return sock
+
+    class _PinnedHTTPConn(urllib3.connection.HTTPConnection):
+        _new_conn = _pinned_new_conn
+
+    class _PinnedHTTPSConn(urllib3.connection.HTTPSConnection):
+        _new_conn = _pinned_new_conn
+
+    class _PinnedHTTPPool(urllib3.connectionpool.HTTPConnectionPool):
+        ConnectionCls = _PinnedHTTPConn
+
+    class _PinnedHTTPSPool(urllib3.connectionpool.HTTPSConnectionPool):
+        ConnectionCls = _PinnedHTTPSConn
+
+    class _PinnedAdapter(HTTPAdapter):
+        def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+            pm = urllib3.poolmanager.PoolManager(
+                num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs
+            )
+            pm.pool_classes_by_scheme = {
+                "http": _PinnedHTTPPool,
+                "https": _PinnedHTTPSPool,
+            }
+            self.poolmanager = pm
+
+    with requests.Session() as sess:
+        sess.trust_env = False
+        adapter = _PinnedAdapter(max_retries=0)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        return sess.post(
+            url,
+            data=data,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
 
 
 def _run_decay_and_notifications(
@@ -356,7 +456,7 @@ def _run_decay_and_notifications(
                     body_bytes = body_str.encode("utf-8")
                     for wh_item in entry.get("webhooks") or ():
                         try:
-                            safe_url = _resolve_and_check_webhook_url(
+                            safe_url, validated_ips = _resolve_and_check_webhook_ips(
                                 str(wh_item["url"]),
                                 allow_http=allow_http_webhooks,
                                 addrinfo_fn=addrinfo_fn,
@@ -365,20 +465,26 @@ def _run_decay_and_notifications(
                             webhooks_blocked += 1
                             continue
                         try:
-                            if poster is None:
-                                import requests
-
-                                poster = requests.post
-                            resp = poster(
-                                safe_url,
-                                data=body_bytes,
-                                headers={
-                                    "Content-Type": "application/json",
-                                    WEBHOOK_SIG_HEADER: str(wh_item["signature"]),
-                                },
-                                timeout=_WEBHOOK_TIMEOUT_S,
-                                allow_redirects=False,
-                            )
+                            wh_headers = {
+                                "Content-Type": "application/json",
+                                WEBHOOK_SIG_HEADER: str(wh_item["signature"]),
+                            }
+                            if poster is not None:
+                                resp = poster(
+                                    safe_url,
+                                    data=body_bytes,
+                                    headers=wh_headers,
+                                    timeout=_WEBHOOK_TIMEOUT_S,
+                                    allow_redirects=False,
+                                )
+                            else:
+                                resp = _post_webhook_pinned(
+                                    safe_url,
+                                    pinned_ip=validated_ips[0],
+                                    data=body_bytes,
+                                    headers=wh_headers,
+                                    timeout=_WEBHOOK_TIMEOUT_S,
+                                )
                             code = int(getattr(resp, "status_code", 0))
                             if 200 <= code < 300:
                                 webhooks_sent += 1
